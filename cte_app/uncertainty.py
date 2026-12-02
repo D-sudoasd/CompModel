@@ -56,6 +56,8 @@ def run_monte_carlo(
     model: ModelName = ModelName.ROM,
     n_samples: int | None = None,
     seed: int | None = None,
+    *,
+    device: str | None = None,
 ) -> MCResult:
     """
     Monte Carlo on inputs. Volume fractions renormalized each draw.
@@ -63,11 +65,6 @@ def run_monte_carlo(
     """
     n = n_samples if n_samples is not None else settings.mc_n_samples
     seed = settings.mc_seed if seed is None else seed
-    rng = np.random.default_rng(seed)
-    dist = settings.mc_distribution
-
-    accepted: list[float] = []
-    # For sensitivity: store parameter vectors vs output
     param_names = [
         "alpha1",
         "alpha2",
@@ -81,6 +78,72 @@ def run_monte_carlo(
         "G1",
         "G2",
     ]
+
+    try:
+        from cte_app.gpu_backend import evaluate_monte_carlo_gpu
+
+        fast = evaluate_monte_carlo_gpu(
+            phase1,
+            phase2,
+            settings,
+            model=model,
+            n_samples=n,
+            seed=seed,
+            device=device,
+        )
+        arr = fast["samples"]
+        P = fast["param_matrix"]
+        rejected = int(fast["rejected"])
+        if arr.size == 0:
+            return MCResult(
+                samples=np.array([]),
+                mean=float("nan"),
+                median=float("nan"),
+                std=float("nan"),
+                p2_5=float("nan"),
+                p97_5=float("nan"),
+                rejected_fraction=1.0,
+                n_accepted=0,
+                sensitivity=[],
+                model_name=model,
+            )
+        sensitivity_fast: list[tuple[str, float]] = []
+        if P.shape[0] >= 3:
+            for j, name in enumerate(param_names):
+                col = P[:, j]
+                if np.all(np.isnan(col)) or np.nanstd(col) == 0:
+                    continue
+                mask = ~np.isnan(col)
+                if mask.sum() < 3:
+                    continue
+                if np.unique(col[mask]).size < 2 or np.unique(arr[mask]).size < 2:
+                    continue
+                rho, _ = stats.spearmanr(col[mask], arr[mask])
+                if np.isnan(rho):
+                    continue
+                sensitivity_fast.append((name, float(abs(rho))))
+            sensitivity_fast.sort(key=lambda x: x[1], reverse=True)
+        shift = arr - arr[0]
+        std_val = float(np.std(shift, ddof=1)) if len(arr) > 1 else 0.0
+        return MCResult(
+            samples=arr,
+            mean=float(np.mean(arr)),
+            median=float(np.median(arr)),
+            std=std_val,
+            p2_5=float(np.percentile(arr, 2.5)),
+            p97_5=float(np.percentile(arr, 97.5)),
+            rejected_fraction=rejected / n,
+            n_accepted=len(arr),
+            sensitivity=sensitivity_fast,
+            model_name=model,
+        )
+    except Exception:
+        pass
+
+    rng = np.random.default_rng(seed)
+    dist = settings.mc_distribution
+
+    accepted: list[float] = []
     param_rows: list[list[float]] = []
     rejected = 0
 

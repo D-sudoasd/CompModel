@@ -72,7 +72,15 @@ def analysis_settings(data: dict) -> dict:
     return {"family": family, "xi": float(xi)}
 
 
-def sweep(project: Composite, family: str, phase_index: int, points: int = 51, xi: float = 2.0) -> list[dict]:
+def sweep(
+    project: Composite,
+    family: str,
+    phase_index: int,
+    points: int = 51,
+    xi: float = 2.0,
+    *,
+    device: str | None = None,
+) -> list[dict]:
     """Vary one volume fraction, preserving the remaining phases' volume ratios."""
     f = volume_fractions(project)
     if isinstance(phase_index, bool) or not isinstance(phase_index, int) or not 0 <= phase_index < len(f):
@@ -82,19 +90,123 @@ def sweep(project: Composite, family: str, phase_index: int, points: int = 51, x
     remainder = sum(v for j, v in enumerate(f) if j != phase_index)
     if remainder <= 0:
         raise HomogenizationError("其余相体积分数之和必须 > 0，才能保持它们的比例。")
+
+    if points >= 16:
+        try:
+            from cte_app.gpu_backend import evaluate_homogenization_sweep_gpu
+
+            # Probe interior point to preserve exact model order & per-model reasons
+            probe = deepcopy(project)
+            probe.basis = "volume"
+            mid_v = 0.5
+            for j, phase in enumerate(probe.phases):
+                phase.fraction = mid_v if j == phase_index else (1 - mid_v) * f[j] / remainder
+            mid_template = evaluate(probe, family, xi=xi)
+
+            gpu_res = evaluate_homogenization_sweep_gpu(
+                project,
+                family,
+                phase_index=phase_index,
+                points=points,
+                xi=xi,
+                device=device,
+            )
+            models_map = gpu_res["models"]
+
+            def _endpoint_rows(step_idx: int) -> list[dict]:
+                val = step_idx / (points - 1)
+                cur = deepcopy(project)
+                cur.basis = "volume"
+                for j, ph in enumerate(cur.phases):
+                    ph.fraction = val if j == phase_index else (1 - val) * f[j] / remainder
+                out_r: list[dict] = []
+                for res in evaluate(cur, family, xi=xi):
+                    if res.reason:
+                        out_r.append(
+                            {
+                                "fraction": val,
+                                "model": res.model,
+                                "property": "",
+                                "value_SI": None,
+                                "reason": res.reason,
+                            }
+                        )
+                    else:
+                        out_r.extend(
+                            {
+                                "fraction": val,
+                                "model": res.model,
+                                "property": key,
+                                "value_SI": v,
+                                "reason": "",
+                            }
+                            for key, v in res.values.items()
+                        )
+                return out_r
+
+            rows: list[dict] = _endpoint_rows(0)
+            for step in range(1, points - 1):
+                value = step / (points - 1)
+                for tmpl in mid_template:
+                    if tmpl.reason or tmpl.model not in models_map:
+                        reason_s = tmpl.reason or gpu_res["unavailable_reasons"].get(
+                            tmpl.model, "不可用"
+                        )
+                        rows.append(
+                            {
+                                "fraction": value,
+                                "model": tmpl.model,
+                                "property": "",
+                                "value_SI": None,
+                                "reason": reason_s,
+                            }
+                        )
+                    else:
+                        m_vals = models_map[tmpl.model]
+                        for key in tmpl.values:
+                            rows.append(
+                                {
+                                    "fraction": value,
+                                    "model": tmpl.model,
+                                    "property": key,
+                                    "value_SI": float(m_vals[key][step]),
+                                    "reason": "",
+                                }
+                            )
+            rows.extend(_endpoint_rows(points - 1))
+            return rows
+        except Exception:
+            pass
+
     rows = []
     for step in range(points):
-        value = step/(points-1)
+        value = step / (points - 1)
         current = deepcopy(project)
         current.basis = "volume"
         for j, phase in enumerate(current.phases):
-            phase.fraction = value if j == phase_index else (1-value)*f[j]/remainder
+            phase.fraction = value if j == phase_index else (1 - value) * f[j] / remainder
         for result in evaluate(current, family, xi=xi):
             if result.reason:
-                rows.append({"fraction": value, "model": result.model, "property": "", "value_SI": None, "reason": result.reason})
+                rows.append(
+                    {
+                        "fraction": value,
+                        "model": result.model,
+                        "property": "",
+                        "value_SI": None,
+                        "reason": result.reason,
+                    }
+                )
             else:
-                rows.extend({"fraction": value, "model": result.model, "property": key,
-                             "value_SI": val, "reason": ""} for key, val in result.values.items())
+                rows.extend(
+                    {
+                        "fraction": value,
+                        "model": result.model,
+                        "property": key,
+                        "value_SI": val,
+                        "reason": "",
+                    }
+                    for key, val in result.values.items()
+                )
     return rows
 
 
