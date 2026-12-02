@@ -108,7 +108,7 @@ def volume_fractions(project: Composite) -> list[float]:
         raise HomogenizationError(f"分数之和必须为 1，当前为 {total:.12g}；请显式调整。")
     if project.basis == "mass":
         fractions = [f / _required(p, "rho") if f > 0 else 0.0
-                     for p, f in zip(project.phases, fractions)]
+                     for p, f in zip(project.phases, fractions, strict=True)]
         total = math.fsum(fractions)
     return [f / total for f in fractions]
 
@@ -140,15 +140,15 @@ def elastic_values(k: float, g: float) -> dict[str, float]:
 
 
 def arithmetic(values: list[float], fractions: list[float]) -> float:
-    return math.fsum(x*f for x, f in zip(values, fractions))
+    return math.fsum(x*f for x, f in zip(values, fractions, strict=True))
 
 
 def harmonic(values: list[float], fractions: list[float]) -> float:
     if any(x < 0 for x in values):
         raise HomogenizationError("调和平均不适用于负系数。")
-    if any(x == 0 and f > 0 for x, f in zip(values, fractions)):
+    if any(x == 0 and f > 0 for x, f in zip(values, fractions, strict=True)):
         return 0.0
-    return 1 / math.fsum(f/x for x, f in zip(values, fractions) if f > 0)
+    return 1 / math.fsum(f/x for x, f in zip(values, fractions, strict=True) if f > 0)
 
 
 def _shifted(values: list[float], fractions: list[float], shift: float) -> float:
@@ -168,7 +168,7 @@ def evaluate(project: Composite, family: str, *, xi: float = 2.0) -> list[Estima
     if family not in FAMILIES:
         raise HomogenizationError(f"未知物理量：{family}")
     fractions = volume_fractions(project)
-    active = [(p, f) for p, f in zip(project.phases, fractions) if f > 0]
+    active = [(p, f) for p, f in zip(project.phases, fractions, strict=True) if f > 0]
     phases, f = [p for p, _ in active], [v for _, v in active]
     results: list[Estimate] = []
 
@@ -279,7 +279,7 @@ def evaluate(project: Composite, family: str, *, xi: float = 2.0) -> list[Estima
                         _elastic(p)
                     return p.properties[key]
                 return _elastic(p)[index]
-            weights = [v*stiffness(p) for p, v in zip(phases, f)]
+            weights = [v*stiffness(p) for p, v in zip(phases, f, strict=True)]
             return {"alpha": arithmetic(values("alpha"), weights)/sum(weights)}
 
         add("Parallel", "一维估计", "相同轴向总应变、线弹性、外力合力为零。", "α=ΣfᵢEᵢαᵢ/ΣfᵢEᵢ", lambda: constrained(2))
@@ -298,7 +298,7 @@ def evaluate(project: Composite, family: str, *, xi: float = 2.0) -> list[Estima
 
         def heat():
             rho = values("rho")
-            volumetric = arithmetic([r*c for r, c in zip(rho, values("cp"))], f)
+            volumetric = arithmetic([r*c for r, c in zip(rho, values("cp"), strict=True)], f)
             effective_rho = arithmetic(rho, f)
             return {"rho": effective_rho, "cp": volumetric/effective_rho}
 

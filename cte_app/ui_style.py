@@ -584,7 +584,7 @@ def three_layer_concept() -> None:
 def model_schematics() -> None:
     """Mini SVG: series vs parallel intuition."""
     st.markdown(
-        f"""
+        """
 <div class="cte-model-schemes">
   <div class="cte-scheme">
     <div class="name rom">串联 · ROM（自由伸长混合）</div>
@@ -688,7 +688,7 @@ def concept_expandable() -> None:
         st.markdown("##### 串联 vs 并联（默认对照）")
         model_schematics()
         st.markdown(
-            f"""
+            """
 | 易误读 | 正确理解 |
 |--------|----------|
 | 推荐模型 = 真值 | 规则建议，需结合微结构与假设 |

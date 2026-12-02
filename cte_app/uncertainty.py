@@ -137,6 +137,8 @@ def run_monte_carlo(
             sensitivity=sensitivity_fast,
             model_name=model,
         )
+    except (ValueError, TypeError, KeyError, IndexError, FileNotFoundError):
+        raise
     except Exception:
         pass
 

@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import os
+import threading
 from typing import Any
 import warnings
 
@@ -54,6 +55,9 @@ _DEVICE_OVERRIDE: ContextVar[str | None] = ContextVar("compcte_device_override",
 
 _CPU_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
 _AUTO_TOKENS = frozenset({"", "1", "true", "yes", "on", "auto", "gpu"})
+_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_OPENCL_CACHE_MAX = 8
+_OPENCL_CACHE_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -171,10 +175,7 @@ def select_opencl_device(
                 else plat.get_devices()
             )
         except Exception:
-            try:
-                devs = plat.get_devices()
-            except Exception:
-                continue
+            continue
         for d_idx, dev in enumerate(devs):
             fp64 = _device_supports_fp64(dev)
             if require_fp64 and not fp64:
@@ -273,7 +274,7 @@ def estimate_vram_batch_size(
 # OpenCL C float64 kernels for multiphase homogenization & 2-phase CTE grids
 # ---------------------------------------------------------------------------
 
-_OPENCL_CACHE: dict[tuple[int, int], tuple[Any, Any, Any]] = {}
+_OPENCL_CACHE: dict[tuple[int, int], tuple[Any, Any, Any, threading.RLock]] = {}
 
 _OPENCL_SRC = r"""
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
@@ -398,21 +399,39 @@ __kernel void two_phase_cte_grid_f64(
 """
 
 
-def _get_opencl_program(plat_idx: int, dev_idx: int) -> tuple[Any, Any, Any]:
+def _get_opencl_program(plat_idx: int, dev_idx: int) -> tuple[Any, Any, Any, threading.RLock]:
     key = (plat_idx, dev_idx)
-    if key in _OPENCL_CACHE:
-        return _OPENCL_CACHE[key]
-    import pyopencl as cl
+    with _OPENCL_CACHE_LOCK:
+        cached = _OPENCL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        import pyopencl as cl
 
-    plat = cl.get_platforms()[plat_idx]
-    dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
-    ctx = cl.Context([dev])
-    queue = cl.CommandQueue(ctx)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        prg = cl.Program(ctx, _OPENCL_SRC).build()
-    _OPENCL_CACHE[key] = (ctx, queue, prg)
-    return ctx, queue, prg
+        plat = cl.get_platforms()[plat_idx]
+        dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
+        ctx = cl.Context([dev])
+        queue = cl.CommandQueue(ctx)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            prg = cl.Program(ctx, _OPENCL_SRC).build()
+        if len(_OPENCL_CACHE) >= _OPENCL_CACHE_MAX:
+            _OPENCL_CACHE.pop(next(iter(_OPENCL_CACHE)))
+        entry = (ctx, queue, prg, threading.RLock())
+        _OPENCL_CACHE[key] = entry
+        return entry
+
+
+def _matmul_maybe_cupy(a: np.ndarray, b: np.ndarray, *, use_cupy: bool) -> np.ndarray:
+    if use_cupy:
+        try:
+            import cupy as cp
+
+            return cp.asnumpy(cp.asarray(a) @ cp.asarray(b))
+        except _VALIDATION_ERRORS:
+            raise
+        except Exception:
+            pass
+    return a @ b
 
 
 def _kg_to_full_dict(k: np.ndarray, g: np.ndarray) -> dict[str, np.ndarray]:
@@ -572,6 +591,8 @@ def evaluate_homogenization_sweep_gpu(
                     k_hsl_np, g_hsl_np = cp.asnumpy(k_hsl), cp.asnumpy(g_hsl)
                     k_hsu_np, g_hsu_np = cp.asnumpy(k_hsu), cp.asnumpy(g_hsu)
                     done = True
+                except _VALIDATION_ERRORS:
+                    raise
                 except Exception:
                     done = False
 
@@ -585,12 +606,8 @@ def evaluate_homogenization_sweep_gpu(
                 try:
                     import pyopencl as cl
 
-                    ctx, queue, prg = _get_opencl_program(info.platform_index, info.device_index)
-                    kern = cl.Kernel(prg, "elastic_multiphase_f64")
+                    ctx, queue, prg, dev_lock = _get_opencl_program(info.platform_index, info.device_index)
                     mf = cl.mem_flags
-                    d_f = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=vf_mat)
-                    d_k = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ks)
-                    d_g = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=gs)
                     kv_np = np.empty(n_rows, dtype=np.float64)
                     gv_np = np.empty(n_rows, dtype=np.float64)
                     kr_np = np.empty(n_rows, dtype=np.float64)
@@ -599,25 +616,32 @@ def evaluate_homogenization_sweep_gpu(
                     g_hsl_np = np.empty(n_rows, dtype=np.float64)
                     k_hsu_np = np.empty(n_rows, dtype=np.float64)
                     g_hsu_np = np.empty(n_rows, dtype=np.float64)
-                    bufs = [cl.Buffer(ctx, mf.WRITE_ONLY, n_rows * 8) for _ in range(8)]
-                    block = 128
-                    gsize = ((n_rows + block - 1) // block) * block
-                    kern(
-                        queue,
-                        (gsize,),
-                        (block,),
-                        d_f,
-                        d_k,
-                        d_g,
-                        np.int32(n_rows),
-                        np.int32(n_phases),
-                        *bufs,
-                    )
-                    outs = [kv_np, gv_np, kr_np, gr_np, k_hsl_np, g_hsl_np, k_hsu_np, g_hsu_np]
-                    for host_a, dev_b in zip(outs, bufs):
-                        cl.enqueue_copy(queue, host_a, dev_b)
-                    queue.finish()
+                    with dev_lock:
+                        kern = cl.Kernel(prg, "elastic_multiphase_f64")
+                        d_f = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=vf_mat)
+                        d_k = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ks)
+                        d_g = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=gs)
+                        bufs = [cl.Buffer(ctx, mf.WRITE_ONLY, n_rows * 8) for _ in range(8)]
+                        block = 128
+                        gsize = ((n_rows + block - 1) // block) * block
+                        kern(
+                            queue,
+                            (gsize,),
+                            (block,),
+                            d_f,
+                            d_k,
+                            d_g,
+                            np.int32(n_rows),
+                            np.int32(n_phases),
+                            *bufs,
+                        )
+                        outs = [kv_np, gv_np, kr_np, gr_np, k_hsl_np, g_hsl_np, k_hsu_np, g_hsu_np]
+                        for host_a, dev_b in zip(outs, bufs, strict=True):
+                            cl.enqueue_copy(queue, host_a, dev_b)
+                        queue.finish()
                     done = True
+                except _VALIDATION_ERRORS:
+                    raise
                 except Exception:
                     done = False
 
@@ -674,7 +698,7 @@ def evaluate_homogenization_sweep_gpu(
         # Halpin-Tsai (scalar xi -> (N,), vector xi -> (N, N_xi))
         try:
             xi_arr = np.asarray(xi, dtype=np.float64)
-            if not np.all(np.isfinite(xi_arr)) or np.any(xi_arr <= 0.0):
+            if xi_arr.size == 0 or not np.all(np.isfinite(xi_arr)) or np.any(xi_arr <= 0.0):
                 raise HomogenizationError("Halpin–Tsai 的 ξ 必须 > 0。")
             m_phase, i_phase, _, _ = _matrix_pair(
                 project.phases, [0.5, 0.5] if n_phases == 2 else []
@@ -689,14 +713,20 @@ def evaluate_homogenization_sweep_gpu(
                 e_ht = em * (1.0 + xi_v * eta * fi) / (1.0 - eta * fi)
             else:
                 xi_1d = xi_arr.reshape(-1)
+                e_ht = None
                 if use_gpu and info.backend == "cupy":
-                    import cupy as cp
+                    try:
+                        import cupy as cp
 
-                    g_fi = cp.asarray(fi)[:, None]
-                    g_xi = cp.asarray(xi_1d)[None, :]
-                    g_eta = (ei / em - 1.0) / (ei / em + g_xi)
-                    e_ht = cp.asnumpy(em * (1.0 + g_xi * g_eta * g_fi) / (1.0 - g_eta * g_fi))
-                else:
+                        g_fi = cp.asarray(fi)[:, None]
+                        g_xi = cp.asarray(xi_1d)[None, :]
+                        g_eta = (ei / em - 1.0) / (ei / em + g_xi)
+                        e_ht = cp.asnumpy(em * (1.0 + g_xi * g_eta * g_fi) / (1.0 - g_eta * g_fi))
+                    except _VALIDATION_ERRORS:
+                        raise
+                    except Exception:
+                        e_ht = None
+                if e_ht is None:
                     eta = (ei / em - 1.0) / (ei / em + xi_1d[None, :])
                     e_ht = em * (1.0 + xi_1d[None, :] * eta * fi[:, None]) / (1.0 - eta * fi[:, None])
             models_out["Halpin–Tsai"] = {"E": e_ht}
@@ -721,21 +751,12 @@ def evaluate_homogenization_sweep_gpu(
             t_grid = None
             alpha_tp = np.array([_required(p, "alpha") for p in project.phases], dtype=np.float64)
 
+        use_cupy_mm = use_gpu and info.backend == "cupy"
         if t_grid is None:
-            if use_gpu and info.backend == "cupy":
-                import cupy as cp
-
-                rom = cp.asnumpy(cp.asarray(vf_mat) @ cp.asarray(alpha_tp))
-            else:
-                rom = vf_mat @ alpha_tp
+            rom = _matmul_maybe_cupy(vf_mat, alpha_tp, use_cupy=use_cupy_mm)
         else:
             # 2D (N_T, N_comp) = alpha_tp (N_T, P) @ vf_mat.T (P, N_comp)
-            if use_gpu and info.backend == "cupy":
-                import cupy as cp
-
-                rom = cp.asnumpy(cp.asarray(alpha_tp) @ cp.asarray(vf_mat.T))
-            else:
-                rom = alpha_tp @ vf_mat.T
+            rom = _matmul_maybe_cupy(alpha_tp, vf_mat.T, use_cupy=use_cupy_mm)
         models_out["ROM"] = {"alpha": rom}
 
         for m_name, mod_key, idx in (("Parallel", "E", 2), ("Turner", "K", 0)):
@@ -754,12 +775,7 @@ def evaluate_homogenization_sweep_gpu(
                 if t_grid is None:
                     val = w_norm @ alpha_tp
                 else:
-                    if use_gpu and info.backend == "cupy":
-                        import cupy as cp
-
-                        val = cp.asnumpy(cp.asarray(alpha_tp) @ cp.asarray(w_norm.T))
-                    else:
-                        val = alpha_tp @ w_norm.T
+                    val = _matmul_maybe_cupy(alpha_tp, w_norm.T, use_cupy=use_cupy_mm)
                 models_out[m_name] = {"alpha": val}
             except HomogenizationError as exc:
                 unavailable[m_name] = str(exc)
@@ -786,12 +802,7 @@ def evaluate_homogenization_sweep_gpu(
             if t_grid is None:
                 ker = w_ker @ alpha_tp
             else:
-                if use_gpu and info.backend == "cupy":
-                    import cupy as cp
-
-                    ker = cp.asnumpy(cp.asarray(alpha_tp) @ cp.asarray(w_ker.T))
-                else:
-                    ker = alpha_tp @ w_ker.T
+                ker = _matmul_maybe_cupy(alpha_tp, w_ker.T, use_cupy=use_cupy_mm)
             models_out["Kerner"] = {"alpha": ker}
         except HomogenizationError as exc:
             unavailable["Kerner"] = str(exc)
@@ -885,14 +896,16 @@ def _batched_phase_xrd_alphas(
 ) -> np.ndarray:
     """Compute (M,) phase XRD-weighted CTEs in SI 1/K across M spectra/perturbations."""
     if phase.use_direct_scalar_cte:
-        if phase.direct_alpha is None:
-            raise ValueError(f"Phase '{phase.phase_name}': missing direct_alpha.")
+        if phase.direct_alpha is None or not np.isfinite(float(phase.direct_alpha)):
+            raise ValueError(f"Phase '{phase.phase_name}': missing or non-finite direct_alpha.")
         val = alpha_to_si(phase.direct_alpha, phase.direct_alpha_unit)
         m = 1
         if peak_areas_batch is not None:
             m = int(np.asarray(peak_areas_batch).shape[0])
         elif r_factors_batch is not None:
             m = int(np.asarray(r_factors_batch).shape[0])
+        if m <= 0:
+            raise ValueError(f"Phase '{phase.phase_name}': empty XRD batch.")
         return np.full(m, val, dtype=np.float64)
 
     rows = [r for r in phase.plane_rows if r.enabled]
@@ -900,11 +913,23 @@ def _batched_phase_xrd_alphas(
         raise ValueError(f"Phase '{phase.phase_name}': no enabled plane rows.")
 
     alphas_si = np.array([alpha_to_si(r.alpha_hkl, r.alpha_unit) for r in rows], dtype=np.float64)
+    if not np.all(np.isfinite(alphas_si)):
+        raise ValueError(f"Phase '{phase.phase_name}': non-finite alpha_hkl values.")
     base_pa = np.array([float(r.peak_area) for r in rows], dtype=np.float64)
     base_rf = np.array([float(r.R_factor) for r in rows], dtype=np.float64)
 
     pa = np.atleast_2d(base_pa if peak_areas_batch is None else np.asarray(peak_areas_batch, dtype=np.float64))
     rf = np.atleast_2d(base_rf if r_factors_batch is None else np.asarray(r_factors_batch, dtype=np.float64))
+    if pa.ndim != 2 or rf.ndim != 2 or pa.shape[0] == 0 or rf.shape[0] == 0:
+        raise ValueError(f"Phase '{phase.phase_name}': XRD batch arrays must be non-empty 2D.")
+    if pa.shape[1] != alphas_si.size or rf.shape[1] != alphas_si.size:
+        raise ValueError(
+            f"Phase '{phase.phase_name}': XRD batch column count must match enabled plane count ({alphas_si.size})."
+        )
+    if not np.all(np.isfinite(pa)) or not np.all(np.isfinite(rf)):
+        raise ValueError(f"Phase '{phase.phase_name}': peak_area and R_factor must be finite.")
+    if pa.shape[0] != rf.shape[0] and pa.shape[0] != 1 and rf.shape[0] != 1:
+        raise ValueError(f"Phase '{phase.phase_name}': peak_areas_batch and r_factors_batch batch sizes must match.")
     m_rows = max(pa.shape[0], rf.shape[0])
     if pa.shape[0] == 1 and m_rows > 1:
         pa = np.broadcast_to(pa, (m_rows, alphas_si.size))
@@ -929,8 +954,8 @@ def _batched_phase_xrd_alphas(
             [-1.0 if r.custom_weight is None else float(r.custom_weight) for r in rows],
             dtype=np.float64,
         )
-        if np.any(cw < 0.0):
-            raise ValueError(f"Phase '{phase.phase_name}': missing or negative custom_weight.")
+        if not np.all(np.isfinite(cw)) or np.any(cw < 0.0):
+            raise ValueError(f"Phase '{phase.phase_name}': missing, non-finite, or negative custom_weight.")
         ci = np.broadcast_to(cw[None, :], (m_rows, alphas_si.size))
     else:
         raise ValueError(f"Unknown R factor definition: {defn}")
@@ -946,7 +971,7 @@ def _batched_phase_xrd_alphas(
                 raise ValueError(f"Phase '{phase.phase_name}': sum of corrected intensities must be > 0.")
             g_a = (g_ci @ cp.asarray(alphas_si)) / g_tot
             return cp.asnumpy(g_a)
-        except ValueError:
+        except _VALIDATION_ERRORS:
             raise
         except Exception:
             pass
@@ -988,6 +1013,8 @@ def evaluate_xrd_cte_grid_gpu(
 
     if temperature_grid_C is not None:
         t_arr = np.asarray(temperature_grid_C, dtype=np.float64).reshape(-1)
+        if t_arr.size == 0 or not np.all(np.isfinite(t_arr)):
+            raise CompositeModelError("temperature_grid_C must be a non-empty finite 1D array.")
         a1 = interpolate_alpha(
             table_to_si(phase1.alpha_table), t_arr, allow_extrapolation=allow_temperature_extrapolation
         )
@@ -1071,6 +1098,8 @@ def evaluate_xrd_cte_grid_gpu(
             else:
                 ker = None
             done = True
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             done = False
 
@@ -1084,51 +1113,54 @@ def evaluate_xrd_cte_grid_gpu(
         try:
             import pyopencl as cl
 
-            ctx, queue, prg = _get_opencl_program(info.platform_index, info.device_index)
-            kern = cl.Kernel(prg, "two_phase_cte_grid_f64")
+            ctx, queue, prg, dev_lock = _get_opencl_program(info.platform_index, info.device_index)
             mf = cl.mem_flags
-            d_a1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a1))
-            d_a2 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a2))
-            d_f1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(f1))
             n_tot = m_rows * n_f
             rom = np.empty((m_rows, n_f), dtype=np.float64)
             par_a = np.empty((m_rows, n_f), dtype=np.float64)
             tur_a = np.empty((m_rows, n_f), dtype=np.float64)
             ker_a = np.empty((m_rows, n_f), dtype=np.float64)
-            d_rom = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
-            d_par = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
-            d_tur = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
-            d_ker = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
-            block = 128
-            gsize = ((n_tot + block - 1) // block) * block
-            kern(
-                queue,
-                (gsize,),
-                (block,),
-                d_a1,
-                d_a2,
-                d_f1,
-                np.float64(E1),
-                np.float64(E2),
-                np.float64(K1),
-                np.float64(K2),
-                np.float64(Gm),
-                np.int32(role_mode),
-                np.int32(m_rows),
-                np.int32(n_f),
-                d_rom,
-                d_par,
-                d_tur,
-                d_ker,
-            )
-            cl.enqueue_copy(queue, rom, d_rom)
-            cl.enqueue_copy(queue, par_a, d_par)
-            cl.enqueue_copy(queue, tur_a, d_tur)
-            cl.enqueue_copy(queue, ker_a, d_ker).wait()
+            with dev_lock:
+                kern = cl.Kernel(prg, "two_phase_cte_grid_f64")
+                d_a1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a1))
+                d_a2 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a2))
+                d_f1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(f1))
+                d_rom = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
+                d_par = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
+                d_tur = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
+                d_ker = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
+                block = 128
+                gsize = ((n_tot + block - 1) // block) * block
+                kern(
+                    queue,
+                    (gsize,),
+                    (block,),
+                    d_a1,
+                    d_a2,
+                    d_f1,
+                    np.float64(E1),
+                    np.float64(E2),
+                    np.float64(K1),
+                    np.float64(K2),
+                    np.float64(Gm),
+                    np.int32(role_mode),
+                    np.int32(m_rows),
+                    np.int32(n_f),
+                    d_rom,
+                    d_par,
+                    d_tur,
+                    d_ker,
+                )
+                cl.enqueue_copy(queue, rom, d_rom)
+                cl.enqueue_copy(queue, par_a, d_par)
+                cl.enqueue_copy(queue, tur_a, d_tur)
+                cl.enqueue_copy(queue, ker_a, d_ker).wait()
             par = par_a if (E1 > 0 and E2 > 0) else None
             tur = tur_a if (K1 > 0 and K2 > 0) else None
             ker = ker_a if role_mode != 0 else None
             done = True
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             done = False
 
@@ -1338,6 +1370,8 @@ def evaluate_monte_carlo_gpu(
 ) -> dict[str, Any]:
     """Batched float64 GPU/CPU Monte Carlo evaluation matching cte_app.uncertainty.run_monte_carlo."""
     n = int(n_samples if n_samples is not None else settings.mc_n_samples)
+    if n <= 0:
+        raise ValueError("n_samples must be a positive integer.")
     seed_val = settings.mc_seed if seed is None else seed
     rng = np.random.default_rng(seed_val)
     dist = settings.mc_distribution
@@ -1389,6 +1423,7 @@ def evaluate_monte_carlo_gpu(
     G1_v, G2_v = G1[idx], G2[idx]
 
     use_gpu = info.backend == "cupy" and idx.size >= 128
+    used_gpu = False
     samples: np.ndarray | None = None
     if use_gpu:
         try:
@@ -1417,6 +1452,9 @@ def evaluate_monte_carlo_gpu(
                     ti = gK1 / (3.0 * gK1 + 4.0 * gGm)
                     g_out = (ga2 * gf2 * tm + ga1 * gf1 * ti) / (gf2 * tm + gf1 * ti)
             samples = cp.asnumpy(g_out)
+            used_gpu = True
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             samples = None
 
@@ -1443,5 +1481,5 @@ def evaluate_monte_carlo_gpu(
         "param_matrix": P,
         "rejected": rejected,
         "n_total": n,
-        "backend": info.backend if use_gpu else "cpu",
+        "backend": info.backend if used_gpu else "cpu",
     }
