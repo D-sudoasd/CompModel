@@ -117,12 +117,12 @@ def compute_phase_xrd_cte(
         )
 
     weights = [i / total for i in intensities]
-    contributions = [w * a for w, a in zip(weights, alphas_si)]
+    contributions = [w * a for w, a in zip(weights, alphas_si, strict=True)]
     alpha_mean = sum(contributions)
 
     # Weighted standard deviation of plane CTEs
     if len(alphas_si) > 1:
-        var = sum(w * (a - alpha_mean) ** 2 for w, a in zip(weights, alphas_si))
+        var = sum(w * (a - alpha_mean) ** 2 for w, a in zip(weights, alphas_si, strict=True))
         weighted_std = math.sqrt(max(var, 0.0))
     else:
         weighted_std = 0.0
