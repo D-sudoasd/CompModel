@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import warnings
 import numpy as np
 from scipy import stats
 
@@ -63,6 +64,9 @@ def run_monte_carlo(
     Monte Carlo on inputs. Volume fractions renormalized each draw.
     Rejects negative moduli, negative peak areas, non-physical Poisson ratios.
     """
+    from cte_app.gpu_backend import _is_oom_error, resolve_device_preference
+
+    pref = resolve_device_preference(device)
     n = n_samples if n_samples is not None else settings.mc_n_samples
     seed = settings.mc_seed if seed is None else seed
     param_names = [
@@ -139,8 +143,14 @@ def run_monte_carlo(
         )
     except (ValueError, TypeError, KeyError, IndexError, FileNotFoundError):
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        if pref in {"cupy", "opencl"} and not _is_oom_error(exc):
+            raise
+        warnings.warn(
+            f"GPU Monte Carlo evaluation failed ({exc}); falling back to scalar CPU evaluation.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     rng = np.random.default_rng(seed)
     dist = settings.mc_distribution

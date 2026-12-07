@@ -129,8 +129,8 @@ def detail_table(w, unit: str = "1e-6/K") -> pd.DataFrame:
 
 def hand_check_beta(sub: pd.DataFrame, r_col: str) -> float:
     """Manual weighted mean in 1e-6/K for verification."""
-    I = sub["Area"] / sub[r_col]
-    w = I / I.sum()
+    intensity = sub["Area"] / sub[r_col]
+    w = intensity / intensity.sum()
     return float((w * sub["CTE"]).sum())
 
 

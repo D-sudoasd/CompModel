@@ -88,10 +88,10 @@ def normalize_hkl_label(label: str) -> str:
         # take first 3 as h k l (ignore hexagonal i if 4 numbers? take h,k,l last three if 4)
         if len(nums) >= 4:
             # Miller-Bravais h k i l -> use h, k, l
-            h, k, _i, l = nums[0], nums[1], nums[2], nums[3]
-            return f"{int(h)},{int(k)},{int(l)}"
-        h, k, l = nums[0], nums[1], nums[2]
-        return f"{int(h)},{int(k)},{int(l)}"
+            h, k, _i, l_idx = nums[0], nums[1], nums[2], nums[3]
+            return f"{int(h)},{int(k)},{int(l_idx)}"
+        h, k, l_idx = nums[0], nums[1], nums[2]
+        return f"{int(h)},{int(k)},{int(l_idx)}"
     # compact like 110 without separators
     digits = _NON_NUM_RE.sub("", s)
     if len(digits) == 3 and digits.isdigit():

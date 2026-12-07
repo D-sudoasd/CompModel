@@ -4,7 +4,9 @@ from copy import deepcopy
 from dataclasses import asdict
 import json
 import math
+import warnings
 
+from cte_app.gpu_backend import _is_oom_error, resolve_device_preference
 from cte_app.homogenization import (
     Composite, Constituent, HomogenizationError, PROPERTIES, evaluate, volume_fractions,
 )
@@ -82,6 +84,7 @@ def sweep(
     device: str | None = None,
 ) -> list[dict]:
     """Vary one volume fraction, preserving the remaining phases' volume ratios."""
+    pref = resolve_device_preference(device)
     f = volume_fractions(project)
     if isinstance(phase_index, bool) or not isinstance(phase_index, int) or not 0 <= phase_index < len(f):
         raise HomogenizationError("扫描相索引无效。")
@@ -175,8 +178,16 @@ def sweep(
                             )
             rows.extend(_endpoint_rows(points - 1))
             return rows
-        except Exception:
-            pass
+        except (HomogenizationError, ValueError, TypeError, KeyError, IndexError):
+            raise
+        except Exception as exc:
+            if pref in {"cupy", "opencl"} and not _is_oom_error(exc):
+                raise
+            warnings.warn(
+                f"GPU homogenization sweep failed ({exc}); falling back to scalar CPU evaluation.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     rows = []
     for step in range(points):

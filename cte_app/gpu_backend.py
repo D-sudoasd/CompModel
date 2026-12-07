@@ -54,10 +54,41 @@ from cte_app.units import alpha_to_si, modulus_to_si
 _DEVICE_OVERRIDE: ContextVar[str | None] = ContextVar("compcte_device_override", default=None)
 
 _CPU_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
-_AUTO_TOKENS = frozenset({"", "1", "true", "yes", "on", "auto", "gpu"})
-_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_AUTO_TOKENS = frozenset({"1", "true", "yes", "on", "auto", "gpu"})
+_CUPY_TOKENS = frozenset({"cuda", "cupy"})
+_OPENCL_TOKENS = frozenset({"opencl", "cl"})
 _OPENCL_CACHE_MAX = 8
 _OPENCL_CACHE_LOCK = threading.RLock()
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    cls_name = type(exc).__name__.lower()
+    mod_name = type(exc).__module__.lower()
+    msg = str(exc).lower()
+    if "outofmemory" in cls_name or "out_of_memory" in cls_name:
+        return True
+    if "cupy" in mod_name and (
+        "out of memory" in msg or "memoryallocation" in cls_name or "cudaerroroutofmemory" in msg
+    ):
+        return True
+    if "pyopencl" in mod_name and (
+        "mem_object_allocation_failure" in msg
+        or "out_of_resources" in msg
+        or "out_of_host_memory" in msg
+    ):
+        return True
+    return False
+
+
+def _free_cupy_pool(cp_mod: Any) -> None:
+    get_pool = getattr(cp_mod, "get_default_memory_pool", None)
+    if callable(get_pool):
+        try:
+            get_pool().free_all_blocks()
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -78,6 +109,8 @@ class GPUBackendInfo:
 @contextmanager
 def device_context(device: str | None):
     """Temporarily override compute device (``auto``, ``cpu``, ``cupy``, ``opencl``)."""
+    if device is not None:
+        resolve_device_preference(device)
     token = _DEVICE_OVERRIDE.set(device)
     try:
         yield
@@ -102,11 +135,13 @@ def resolve_device_preference(device: str | None = None) -> str:
         return "cpu"
     if token in _AUTO_TOKENS:
         return "auto"
-    if token in {"cuda", "cupy"}:
+    if token in _CUPY_TOKENS:
         return "cupy"
-    if token in {"opencl", "cl"}:
+    if token in _OPENCL_TOKENS:
         return "opencl"
-    return "auto"
+    raise ValueError(
+        f"Unsupported device preference {raw!r}; expected one of 'auto', 'cpu', 'cupy', or 'opencl'."
+    )
 
 
 def score_opencl_device(platform: Any, device: Any) -> tuple[int, int, int, int, int]:
@@ -154,6 +189,7 @@ def select_opencl_device(
     *,
     require_fp64: bool = True,
     platforms: list[Any] | None = None,
+    strict: bool = False,
 ) -> tuple[int, int, GPUBackendInfo] | None:
     if platforms is None:
         try:
@@ -161,7 +197,15 @@ def select_opencl_device(
 
             platforms = list(cl.get_platforms())
             gpu_type = cl.device_type.GPU
-        except Exception:
+        except Exception as exc:
+            if strict:
+                if isinstance(exc, RuntimeError):
+                    raise
+                raise RuntimeError(
+                    f"OpenCL backend requested explicitly, but initialization failed: {exc}"
+                ) from exc
+            if not isinstance(exc, ImportError):
+                warnings.warn(f"OpenCL probe failed ({exc}); falling back.", RuntimeWarning, stacklevel=2)
             return None
     else:
         gpu_type = None
@@ -204,11 +248,13 @@ def select_opencl_device(
     return best.platform_index, best.device_index, best
 
 
-def _probe_cupy() -> GPUBackendInfo | None:
+def _probe_cupy(*, strict: bool = False) -> GPUBackendInfo | None:
     try:
         import cupy as cp
 
         if cp.cuda.runtime.getDeviceCount() <= 0:
+            if strict:
+                raise RuntimeError("CuPy backend requested explicitly, but no CUDA device was found.")
             return None
         dev_id = int(cp.cuda.runtime.getDevice())
         props = cp.cuda.runtime.getDeviceProperties(dev_id)
@@ -232,7 +278,15 @@ def _probe_cupy() -> GPUBackendInfo | None:
             host_unified_memory=bool(props.get("integrated", 0)),
             supports_fp64=True,
         )
-    except Exception:
+    except Exception as exc:
+        if strict:
+            if isinstance(exc, RuntimeError):
+                raise
+            raise RuntimeError(
+                f"CuPy backend requested explicitly, but initialization failed: {exc}"
+            ) from exc
+        if not isinstance(exc, ImportError):
+            warnings.warn(f"CuPy probe failed ({exc}); falling back.", RuntimeWarning, stacklevel=2)
         return None
 
 
@@ -240,16 +294,23 @@ def get_gpu_backend(device: str | None = None, *, require_fp64: bool = True) -> 
     pref = resolve_device_preference(device)
     if pref == "cpu":
         return GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
-    if pref in {"auto", "cupy"}:
-        cu = _probe_cupy()
-        if cu is not None:
-            return cu
-        if pref == "cupy":
-            return GPUBackendInfo(backend="cpu", device_name="CPU fallback (CuPy unavailable)")
-    if pref in {"auto", "opencl"}:
-        cl_sel = select_opencl_device(require_fp64=require_fp64)
-        if cl_sel is not None:
-            return cl_sel[2]
+    if pref == "cupy":
+        cu = _probe_cupy(strict=True)
+        assert cu is not None
+        return cu
+    if pref == "opencl":
+        cl_sel = select_opencl_device(require_fp64=require_fp64, strict=True)
+        if cl_sel is None:
+            raise RuntimeError(
+                "OpenCL FP64 backend requested explicitly, but no suitable OpenCL GPU device was found."
+            )
+        return cl_sel[2]
+    cu = _probe_cupy(strict=False)
+    if cu is not None:
+        return cu
+    cl_sel = select_opencl_device(require_fp64=require_fp64, strict=False)
+    if cl_sel is not None:
+        return cl_sel[2]
     return GPUBackendInfo(backend="cpu", device_name="CPU fallback")
 
 
@@ -421,17 +482,59 @@ def _get_opencl_program(plat_idx: int, dev_idx: int) -> tuple[Any, Any, Any, thr
         return entry
 
 
-def _matmul_maybe_cupy(a: np.ndarray, b: np.ndarray, *, use_cupy: bool) -> np.ndarray:
-    if use_cupy:
+def _matmul_maybe_cupy(
+    a: np.ndarray,
+    b: np.ndarray,
+    *,
+    use_cupy: bool,
+    strict: bool = False,
+) -> tuple[np.ndarray, bool]:
+    if use_cupy and a.shape[0] > 0:
+        m_rows = int(a.shape[0])
+        out_shape = (m_rows,) if b.ndim == 1 else (m_rows, int(b.shape[1]))
+        out = np.empty(out_shape, dtype=np.float64)
+        chunk = m_rows
+        pos = 0
         try:
             import cupy as cp
 
-            return cp.asnumpy(cp.asarray(a) @ cp.asarray(b))
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
-    return a @ b
+            gb = cp.asarray(b)
+            while pos < m_rows:
+                end = min(m_rows, pos + chunk)
+                try:
+                    ga = cp.asarray(a[pos:end])
+                    out[pos:end] = cp.asnumpy(ga @ gb)
+                    pos = end
+                except Exception as exc:
+                    if _is_oom_error(exc):
+                        _free_cupy_pool(cp)
+                        if chunk > 1:
+                            chunk = max(1, chunk // 2)
+                            continue
+                        warnings.warn(
+                            f"CuPy matmul OOM at chunk=1 ({exc}); falling back to CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        return a @ b, False
+                    if strict:
+                        raise
+                    warnings.warn(
+                        f"CuPy matmul failed ({exc}); falling back to CPU.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    return a @ b, False
+            return out, True
+        except Exception as exc:
+            if strict and not _is_oom_error(exc):
+                raise
+            warnings.warn(
+                f"CuPy matmul failed ({exc}); falling back to CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    return a @ b, False
 
 
 def _kg_to_full_dict(k: np.ndarray, g: np.ndarray) -> dict[str, np.ndarray]:
@@ -511,6 +614,7 @@ def evaluate_homogenization_sweep_gpu(
     device: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate multiphase homogenization sweeps in SI float64 on discrete RTX GPU or CPU."""
+    pref = resolve_device_preference(device)
     if family not in FAMILIES:
         raise HomogenizationError(f"未知物理量：{family}")
 
@@ -521,10 +625,10 @@ def evaluate_homogenization_sweep_gpu(
         sweep_axis = vf_mat[:, min(max(0, int(phase_index)), vf_mat.shape[1] - 1)]
 
     n_rows, n_phases = vf_mat.shape
-    pref = resolve_device_preference(device)
     info = get_gpu_backend(device, require_fp64=True)
     use_gpu = info.backend != "cpu" and (n_rows >= 64 or pref in {"cupy", "opencl"})
-    used_backend = info if use_gpu else GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
+    cpu_backend = GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
+    used_backend = cpu_backend
 
     models_out: dict[str, dict[str, np.ndarray]] = {}
     unavailable: dict[str, str] = {}
@@ -550,50 +654,93 @@ def evaluate_homogenization_sweep_gpu(
         if ks is not None and gs is not None:
             done = False
             if use_gpu and info.backend == "cupy":
+                kv_np = np.empty(n_rows, dtype=np.float64)
+                gv_np = np.empty(n_rows, dtype=np.float64)
+                kr_np = np.empty(n_rows, dtype=np.float64)
+                gr_np = np.empty(n_rows, dtype=np.float64)
+                k_hsl_np = np.empty(n_rows, dtype=np.float64)
+                g_hsl_np = np.empty(n_rows, dtype=np.float64)
+                k_hsu_np = np.empty(n_rows, dtype=np.float64)
+                g_hsu_np = np.empty(n_rows, dtype=np.float64)
+                chunk = max(1, min(n_rows, estimate_vram_batch_size(max(128, n_phases * 64), device=device)))
+                pos = 0
                 try:
                     import cupy as cp
 
-                    gf = cp.asarray(vf_mat)
                     gk = cp.asarray(ks)[None, :]
                     gg = cp.asarray(gs)[None, :]
-                    active = gf > 0.0
+                    while pos < n_rows:
+                        end = min(n_rows, pos + chunk)
+                        try:
+                            gf = cp.asarray(vf_mat[pos:end])
+                            active = gf > 0.0
 
-                    kv = cp.sum(gf * gk, axis=1)
-                    gv = cp.sum(gf * gg, axis=1)
-                    kr = 1.0 / cp.sum(cp.where(active, gf / gk, 0.0), axis=1)
-                    gr = 1.0 / cp.sum(cp.where(active, gf / gg, 0.0), axis=1)
+                            kv = cp.sum(gf * gk, axis=1)
+                            gv = cp.sum(gf * gg, axis=1)
+                            kr = 1.0 / cp.sum(cp.where(active, gf / gk, 0.0), axis=1)
+                            gr = 1.0 / cp.sum(cp.where(active, gf / gg, 0.0), axis=1)
 
-                    k_min = cp.min(cp.where(active, gk, cp.inf), axis=1)
-                    k_max = cp.max(cp.where(active, gk, -cp.inf), axis=1)
-                    g_min = cp.min(cp.where(active, gg, cp.inf), axis=1)
-                    g_max = cp.max(cp.where(active, gg, -cp.inf), axis=1)
+                            k_min = cp.min(cp.where(active, gk, cp.inf), axis=1)
+                            k_max = cp.max(cp.where(active, gk, -cp.inf), axis=1)
+                            g_min = cp.min(cp.where(active, gg, cp.inf), axis=1)
+                            g_max = cp.max(cp.where(active, gg, -cp.inf), axis=1)
 
-                    s_kl = 4.0 * g_min / 3.0
-                    z_l = g_min * (9.0 * k_min + 8.0 * g_min) / (6.0 * (k_min + 2.0 * g_min))
-                    s_ku = 4.0 * g_max / 3.0
-                    z_u = g_max * (9.0 * k_max + 8.0 * g_max) / (6.0 * (k_max + 2.0 * g_max))
+                            s_kl = 4.0 * g_min / 3.0
+                            z_l = g_min * (9.0 * k_min + 8.0 * g_min) / (6.0 * (k_min + 2.0 * g_min))
+                            s_ku = 4.0 * g_max / 3.0
+                            z_u = g_max * (9.0 * k_max + 8.0 * g_max) / (6.0 * (k_max + 2.0 * g_max))
 
-                    k_hsl = (
-                        1.0 / cp.sum(cp.where(active, gf / (gk + s_kl[:, None]), 0.0), axis=1)
-                    ) - s_kl
-                    g_hsl = (
-                        1.0 / cp.sum(cp.where(active, gf / (gg + z_l[:, None]), 0.0), axis=1)
-                    ) - z_l
-                    k_hsu = (
-                        1.0 / cp.sum(cp.where(active, gf / (gk + s_ku[:, None]), 0.0), axis=1)
-                    ) - s_ku
-                    g_hsu = (
-                        1.0 / cp.sum(cp.where(active, gf / (gg + z_u[:, None]), 0.0), axis=1)
-                    ) - z_u
+                            k_hsl = (
+                                1.0 / cp.sum(cp.where(active, gf / (gk + s_kl[:, None]), 0.0), axis=1)
+                            ) - s_kl
+                            g_hsl = (
+                                1.0 / cp.sum(cp.where(active, gf / (gg + z_l[:, None]), 0.0), axis=1)
+                            ) - z_l
+                            k_hsu = (
+                                1.0 / cp.sum(cp.where(active, gf / (gk + s_ku[:, None]), 0.0), axis=1)
+                            ) - s_ku
+                            g_hsu = (
+                                1.0 / cp.sum(cp.where(active, gf / (gg + z_u[:, None]), 0.0), axis=1)
+                            ) - z_u
 
-                    kv_np, gv_np = cp.asnumpy(kv), cp.asnumpy(gv)
-                    kr_np, gr_np = cp.asnumpy(kr), cp.asnumpy(gr)
-                    k_hsl_np, g_hsl_np = cp.asnumpy(k_hsl), cp.asnumpy(g_hsl)
-                    k_hsu_np, g_hsu_np = cp.asnumpy(k_hsu), cp.asnumpy(g_hsu)
-                    done = True
-                except _VALIDATION_ERRORS:
-                    raise
-                except Exception:
+                            kv_np[pos:end], gv_np[pos:end] = cp.asnumpy(kv), cp.asnumpy(gv)
+                            kr_np[pos:end], gr_np[pos:end] = cp.asnumpy(kr), cp.asnumpy(gr)
+                            k_hsl_np[pos:end], g_hsl_np[pos:end] = cp.asnumpy(k_hsl), cp.asnumpy(g_hsl)
+                            k_hsu_np[pos:end], g_hsu_np[pos:end] = cp.asnumpy(k_hsu), cp.asnumpy(g_hsu)
+                            pos = end
+                        except Exception as exc:
+                            if _is_oom_error(exc):
+                                _free_cupy_pool(cp)
+                                if chunk > 1:
+                                    chunk = max(1, chunk // 2)
+                                    continue
+                                warnings.warn(
+                                    f"CuPy elastic sweep OOM at chunk=1 ({exc}); falling back to CPU.",
+                                    RuntimeWarning,
+                                    stacklevel=2,
+                                )
+                                done = False
+                                break
+                            if pref == "cupy":
+                                raise
+                            warnings.warn(
+                                f"CuPy elastic sweep failed ({exc}); falling back to CPU.",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                            done = False
+                            break
+                    else:
+                        done = True
+                        used_backend = info
+                except Exception as exc:
+                    if pref == "cupy" and not _is_oom_error(exc):
+                        raise
+                    warnings.warn(
+                        f"CuPy elastic sweep failed ({exc}); falling back to CPU.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
                     done = False
 
             if (
@@ -603,50 +750,99 @@ def evaluate_homogenization_sweep_gpu(
                 and info.platform_index is not None
                 and info.device_index is not None
             ):
+                kv_np = np.empty(n_rows, dtype=np.float64)
+                gv_np = np.empty(n_rows, dtype=np.float64)
+                kr_np = np.empty(n_rows, dtype=np.float64)
+                gr_np = np.empty(n_rows, dtype=np.float64)
+                k_hsl_np = np.empty(n_rows, dtype=np.float64)
+                g_hsl_np = np.empty(n_rows, dtype=np.float64)
+                k_hsu_np = np.empty(n_rows, dtype=np.float64)
+                g_hsu_np = np.empty(n_rows, dtype=np.float64)
+                chunk = max(1, min(n_rows, estimate_vram_batch_size(max(128, n_phases * 64), device=device)))
+                pos = 0
                 try:
                     import pyopencl as cl
 
                     ctx, queue, prg, dev_lock = _get_opencl_program(info.platform_index, info.device_index)
                     mf = cl.mem_flags
-                    kv_np = np.empty(n_rows, dtype=np.float64)
-                    gv_np = np.empty(n_rows, dtype=np.float64)
-                    kr_np = np.empty(n_rows, dtype=np.float64)
-                    gr_np = np.empty(n_rows, dtype=np.float64)
-                    k_hsl_np = np.empty(n_rows, dtype=np.float64)
-                    g_hsl_np = np.empty(n_rows, dtype=np.float64)
-                    k_hsu_np = np.empty(n_rows, dtype=np.float64)
-                    g_hsu_np = np.empty(n_rows, dtype=np.float64)
                     with dev_lock:
                         kern = cl.Kernel(prg, "elastic_multiphase_f64")
-                        d_f = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=vf_mat)
                         d_k = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ks)
                         d_g = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=gs)
-                        bufs = [cl.Buffer(ctx, mf.WRITE_ONLY, n_rows * 8) for _ in range(8)]
-                        block = 128
-                        gsize = ((n_rows + block - 1) // block) * block
-                        kern(
-                            queue,
-                            (gsize,),
-                            (block,),
-                            d_f,
-                            d_k,
-                            d_g,
-                            np.int32(n_rows),
-                            np.int32(n_phases),
-                            *bufs,
-                        )
-                        outs = [kv_np, gv_np, kr_np, gr_np, k_hsl_np, g_hsl_np, k_hsu_np, g_hsu_np]
-                        for host_a, dev_b in zip(outs, bufs, strict=True):
-                            cl.enqueue_copy(queue, host_a, dev_b)
-                        queue.finish()
-                    done = True
-                except _VALIDATION_ERRORS:
-                    raise
-                except Exception:
+                        while pos < n_rows:
+                            end = min(n_rows, pos + chunk)
+                            cur_n = end - pos
+                            try:
+                                vf_chunk = np.ascontiguousarray(vf_mat[pos:end], dtype=np.float64)
+                                d_f = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=vf_chunk)
+                                bufs = [cl.Buffer(ctx, mf.WRITE_ONLY, cur_n * 8) for _ in range(8)]
+                                block = 128
+                                gsize = ((cur_n + block - 1) // block) * block
+                                kern(
+                                    queue,
+                                    (gsize,),
+                                    (block,),
+                                    d_f,
+                                    d_k,
+                                    d_g,
+                                    np.int32(cur_n),
+                                    np.int32(n_phases),
+                                    *bufs,
+                                )
+                                outs = [
+                                    np.empty(cur_n, dtype=np.float64)
+                                    for _ in range(8)
+                                ]
+                                for host_a, dev_b in zip(outs, bufs, strict=True):
+                                    cl.enqueue_copy(queue, host_a, dev_b)
+                                queue.finish()
+                                (
+                                    kv_np[pos:end],
+                                    gv_np[pos:end],
+                                    kr_np[pos:end],
+                                    gr_np[pos:end],
+                                    k_hsl_np[pos:end],
+                                    g_hsl_np[pos:end],
+                                    k_hsu_np[pos:end],
+                                    g_hsu_np[pos:end],
+                                ) = outs
+                                pos = end
+                            except Exception as exc:
+                                if _is_oom_error(exc):
+                                    if chunk > 1:
+                                        chunk = max(1, chunk // 2)
+                                        continue
+                                    warnings.warn(
+                                        f"OpenCL elastic sweep OOM at chunk=1 ({exc}); falling back to CPU.",
+                                        RuntimeWarning,
+                                        stacklevel=2,
+                                    )
+                                    done = False
+                                    break
+                                if pref == "opencl":
+                                    raise
+                                warnings.warn(
+                                    f"OpenCL elastic sweep failed ({exc}); falling back to CPU.",
+                                    RuntimeWarning,
+                                    stacklevel=2,
+                                )
+                                done = False
+                                break
+                        else:
+                            done = True
+                            used_backend = info
+                except Exception as exc:
+                    if pref == "opencl" and not _is_oom_error(exc):
+                        raise
+                    warnings.warn(
+                        f"OpenCL elastic sweep failed ({exc}); falling back to CPU.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
                     done = False
 
             if not done:
-                used_backend = GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
+                used_backend = cpu_backend
                 active = vf_mat > 0.0
                 kv_np = vf_mat @ ks
                 gv_np = vf_mat @ gs
@@ -715,16 +911,55 @@ def evaluate_homogenization_sweep_gpu(
                 xi_1d = xi_arr.reshape(-1)
                 e_ht = None
                 if use_gpu and info.backend == "cupy":
+                    e_ht_buf = np.empty((n_rows, xi_1d.size), dtype=np.float64)
+                    chunk = max(1, min(n_rows, estimate_vram_batch_size(max(64, xi_1d.size * 16), device=device)))
+                    pos = 0
                     try:
                         import cupy as cp
 
-                        g_fi = cp.asarray(fi)[:, None]
                         g_xi = cp.asarray(xi_1d)[None, :]
                         g_eta = (ei / em - 1.0) / (ei / em + g_xi)
-                        e_ht = cp.asnumpy(em * (1.0 + g_xi * g_eta * g_fi) / (1.0 - g_eta * g_fi))
-                    except _VALIDATION_ERRORS:
-                        raise
-                    except Exception:
+                        while pos < n_rows:
+                            end = min(n_rows, pos + chunk)
+                            try:
+                                g_fi = cp.asarray(fi[pos:end])[:, None]
+                                e_ht_buf[pos:end] = cp.asnumpy(
+                                    em * (1.0 + g_xi * g_eta * g_fi) / (1.0 - g_eta * g_fi)
+                                )
+                                pos = end
+                            except Exception as exc:
+                                if _is_oom_error(exc):
+                                    _free_cupy_pool(cp)
+                                    if chunk > 1:
+                                        chunk = max(1, chunk // 2)
+                                        continue
+                                    warnings.warn(
+                                        f"CuPy Halpin-Tsai OOM at chunk=1 ({exc}); falling back to CPU.",
+                                        RuntimeWarning,
+                                        stacklevel=2,
+                                    )
+                                    e_ht_buf = None
+                                    break
+                                if pref == "cupy":
+                                    raise
+                                warnings.warn(
+                                    f"CuPy Halpin-Tsai failed ({exc}); falling back to CPU.",
+                                    RuntimeWarning,
+                                    stacklevel=2,
+                                )
+                                e_ht_buf = None
+                                break
+                        e_ht = e_ht_buf
+                        if e_ht is not None and used_backend.backend == "cpu":
+                            used_backend = info
+                    except Exception as exc:
+                        if pref == "cupy" and not _is_oom_error(exc):
+                            raise
+                        warnings.warn(
+                            f"CuPy Halpin-Tsai failed ({exc}); falling back to CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                         e_ht = None
                 if e_ht is None:
                     eta = (ei / em - 1.0) / (ei / em + xi_1d[None, :])
@@ -752,11 +987,14 @@ def evaluate_homogenization_sweep_gpu(
             alpha_tp = np.array([_required(p, "alpha") for p in project.phases], dtype=np.float64)
 
         use_cupy_mm = use_gpu and info.backend == "cupy"
+        strict_cupy = pref == "cupy"
+        used_cupy_any = False
         if t_grid is None:
-            rom = _matmul_maybe_cupy(vf_mat, alpha_tp, use_cupy=use_cupy_mm)
+            rom, u_rom = _matmul_maybe_cupy(vf_mat, alpha_tp, use_cupy=use_cupy_mm, strict=strict_cupy)
         else:
             # 2D (N_T, N_comp) = alpha_tp (N_T, P) @ vf_mat.T (P, N_comp)
-            rom = _matmul_maybe_cupy(alpha_tp, vf_mat.T, use_cupy=use_cupy_mm)
+            rom, u_rom = _matmul_maybe_cupy(alpha_tp, vf_mat.T, use_cupy=use_cupy_mm, strict=strict_cupy)
+        used_cupy_any |= u_rom
         models_out["ROM"] = {"alpha": rom}
 
         for m_name, mod_key, idx in (("Parallel", "E", 2), ("Turner", "K", 0)):
@@ -773,9 +1011,10 @@ def evaluate_homogenization_sweep_gpu(
                 w_mat = vf_mat * s_vec[None, :]
                 w_norm = w_mat / np.sum(w_mat, axis=1, keepdims=True)
                 if t_grid is None:
-                    val = w_norm @ alpha_tp
+                    val, u_m = _matmul_maybe_cupy(w_norm, alpha_tp, use_cupy=use_cupy_mm, strict=strict_cupy)
                 else:
-                    val = _matmul_maybe_cupy(alpha_tp, w_norm.T, use_cupy=use_cupy_mm)
+                    val, u_m = _matmul_maybe_cupy(alpha_tp, w_norm.T, use_cupy=use_cupy_mm, strict=strict_cupy)
+                used_cupy_any |= u_m
                 models_out[m_name] = {"alpha": val}
             except HomogenizationError as exc:
                 unavailable[m_name] = str(exc)
@@ -800,12 +1039,15 @@ def evaluate_homogenization_sweep_gpu(
             w_ker[:, m_idx] = wm
             w_ker[:, i_idx] = wi
             if t_grid is None:
-                ker = w_ker @ alpha_tp
+                ker, u_k = _matmul_maybe_cupy(w_ker, alpha_tp, use_cupy=use_cupy_mm, strict=strict_cupy)
             else:
-                ker = _matmul_maybe_cupy(alpha_tp, w_ker.T, use_cupy=use_cupy_mm)
+                ker, u_k = _matmul_maybe_cupy(alpha_tp, w_ker.T, use_cupy=use_cupy_mm, strict=strict_cupy)
+            used_cupy_any |= u_k
             models_out["Kerner"] = {"alpha": ker}
         except HomogenizationError as exc:
             unavailable["Kerner"] = str(exc)
+        if used_cupy_any:
+            used_backend = info
 
     elif family in {"k", "sigma", "custom"}:
         key = family
@@ -895,6 +1137,7 @@ def _batched_phase_xrd_alphas(
     device: str | None = None,
 ) -> np.ndarray:
     """Compute (M,) phase XRD-weighted CTEs in SI 1/K across M spectra/perturbations."""
+    pref = resolve_device_preference(device)
     if phase.use_direct_scalar_cte:
         if phase.direct_alpha is None or not np.isfinite(float(phase.direct_alpha)):
             raise ValueError(f"Phase '{phase.phase_name}': missing or non-finite direct_alpha.")
@@ -906,6 +1149,7 @@ def _batched_phase_xrd_alphas(
             m = int(np.asarray(r_factors_batch).shape[0])
         if m <= 0:
             raise ValueError(f"Phase '{phase.phase_name}': empty XRD batch.")
+        get_gpu_backend(device, require_fp64=True)
         return np.full(m, val, dtype=np.float64)
 
     rows = [r for r in phase.plane_rows if r.enabled]
@@ -960,25 +1204,57 @@ def _batched_phase_xrd_alphas(
     else:
         raise ValueError(f"Unknown R factor definition: {defn}")
 
-    info = get_gpu_backend(device, require_fp64=True)
-    if info.backend == "cupy" and m_rows >= 256:
-        try:
-            import cupy as cp
-
-            g_ci = cp.asarray(ci)
-            g_tot = cp.sum(g_ci, axis=1)
-            if bool(cp.any(g_tot <= 0.0)):
-                raise ValueError(f"Phase '{phase.phase_name}': sum of corrected intensities must be > 0.")
-            g_a = (g_ci @ cp.asarray(alphas_si)) / g_tot
-            return cp.asnumpy(g_a)
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
-
     tot = np.sum(ci, axis=1)
     if np.any(tot <= 0.0):
         raise ValueError(f"Phase '{phase.phase_name}': sum of corrected intensities must be > 0.")
+
+    info = get_gpu_backend(device, require_fp64=True)
+    if info.backend == "cupy" and (m_rows >= 256 or pref == "cupy"):
+        out = np.empty(m_rows, dtype=np.float64)
+        chunk = max(1, min(m_rows, estimate_vram_batch_size(max(64, alphas_si.size * 16), device=device)))
+        pos = 0
+        try:
+            import cupy as cp
+
+            g_alphas = cp.asarray(alphas_si)
+            while pos < m_rows:
+                end = min(m_rows, pos + chunk)
+                try:
+                    g_ci = cp.asarray(ci[pos:end])
+                    g_tot = cp.sum(g_ci, axis=1)
+                    out[pos:end] = cp.asnumpy((g_ci @ g_alphas) / g_tot)
+                    pos = end
+                except Exception as exc:
+                    if _is_oom_error(exc):
+                        _free_cupy_pool(cp)
+                        if chunk > 1:
+                            chunk = max(1, chunk // 2)
+                            continue
+                        warnings.warn(
+                            f"CuPy phase XRD weighting OOM at chunk=1 ({exc}); falling back to CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        break
+                    if pref == "cupy":
+                        raise
+                    warnings.warn(
+                        f"CuPy phase XRD weighting failed ({exc}); falling back to CPU.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    break
+            else:
+                return out
+        except Exception as exc:
+            if pref == "cupy" and not _is_oom_error(exc):
+                raise
+            warnings.warn(
+                f"CuPy phase XRD weighting failed ({exc}); falling back to CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
     return (ci @ alphas_si) / tot
 
 
@@ -1000,6 +1276,7 @@ def evaluate_xrd_cte_grid_gpu(
     device: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate 2-phase XRD-weighted or tabular CTE across (M_spectra_or_T, N_f) grids on RTX GPU."""
+    pref = resolve_device_preference(device)
     f1 = np.asarray(f1_grid, dtype=np.float64).reshape(-1)
     if f1.size == 0 or not np.all(np.isfinite(f1)):
         raise CompositeModelError("f1_grid must be a non-empty finite 1D array.")
@@ -1064,43 +1341,91 @@ def evaluate_xrd_cte_grid_gpu(
 
     m_rows = a1.size
     n_f = f1.size
-    pref = resolve_device_preference(device)
     info = get_gpu_backend(device, require_fp64=True)
     use_gpu = info.backend != "cpu" and (m_rows * n_f >= 256 or pref in {"cupy", "opencl"})
     used = info if use_gpu else GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
     done = False
 
     if use_gpu and info.backend == "cupy":
+        rom = np.empty((m_rows, n_f), dtype=np.float64)
+        par_a = np.empty((m_rows, n_f), dtype=np.float64) if (E1 > 0 and E2 > 0) else None
+        tur_a = np.empty((m_rows, n_f), dtype=np.float64) if (K1 > 0 and K2 > 0) else None
+        ker_a = np.empty((m_rows, n_f), dtype=np.float64) if role_mode != 0 else None
+        chunk_rows = m_rows > 1
+        axis_len = m_rows if chunk_rows else n_f
+        bytes_per_step = max(64, (n_f if chunk_rows else m_rows) * 40)
+        chunk = max(1, min(axis_len, estimate_vram_batch_size(bytes_per_step, device=device)))
+        pos = 0
         try:
             import cupy as cp
 
-            ga1 = cp.asarray(a1)[:, None]
-            ga2 = cp.asarray(a2)[:, None]
-            gf1 = cp.asarray(f1)[None, :]
-            gf2 = 1.0 - gf1
-            rom = cp.asnumpy(gf1 * ga1 + gf2 * ga2)
-            par = (
-                cp.asnumpy((gf1 * E1 * ga1 + gf2 * E2 * ga2) / (gf1 * E1 + gf2 * E2))
-                if (E1 > 0 and E2 > 0)
-                else None
-            )
-            tur = (
-                cp.asnumpy((gf1 * K1 * ga1 + gf2 * K2 * ga2) / (gf1 * K1 + gf2 * K2))
-                if (K1 > 0 and K2 > 0)
-                else None
-            )
-            if role_mode == 1:
-                tm, ti = K1 / (3.0 * K1 + 4.0 * Gm), K2 / (3.0 * K2 + 4.0 * Gm)
-                ker = cp.asnumpy((ga1 * gf1 * tm + ga2 * gf2 * ti) / (gf1 * tm + gf2 * ti))
-            elif role_mode == 2:
-                tm, ti = K2 / (3.0 * K2 + 4.0 * Gm), K1 / (3.0 * K1 + 4.0 * Gm)
-                ker = cp.asnumpy((ga2 * gf2 * tm + ga1 * gf1 * ti) / (gf2 * tm + gf1 * ti))
+            if chunk_rows:
+                gf1 = cp.asarray(f1)[None, :]
+                gf2 = 1.0 - gf1
             else:
-                ker = None
-            done = True
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
+                ga1 = cp.asarray(a1)[:, None]
+                ga2 = cp.asarray(a2)[:, None]
+
+            while pos < axis_len:
+                end = min(axis_len, pos + chunk)
+                try:
+                    if chunk_rows:
+                        ga1 = cp.asarray(a1[pos:end])[:, None]
+                        ga2 = cp.asarray(a2[pos:end])[:, None]
+                        sl = (slice(pos, end), slice(None))
+                    else:
+                        gf1 = cp.asarray(f1[pos:end])[None, :]
+                        gf2 = 1.0 - gf1
+                        sl = (slice(None), slice(pos, end))
+
+                    rom[sl] = cp.asnumpy(gf1 * ga1 + gf2 * ga2)
+                    if par_a is not None:
+                        par_a[sl] = cp.asnumpy((gf1 * E1 * ga1 + gf2 * E2 * ga2) / (gf1 * E1 + gf2 * E2))
+                    if tur_a is not None:
+                        tur_a[sl] = cp.asnumpy((gf1 * K1 * ga1 + gf2 * K2 * ga2) / (gf1 * K1 + gf2 * K2))
+                    if ker_a is not None:
+                        if role_mode == 1:
+                            tm, ti = K1 / (3.0 * K1 + 4.0 * Gm), K2 / (3.0 * K2 + 4.0 * Gm)
+                            ker_a[sl] = cp.asnumpy((ga1 * gf1 * tm + ga2 * gf2 * ti) / (gf1 * tm + gf2 * ti))
+                        else:
+                            tm, ti = K2 / (3.0 * K2 + 4.0 * Gm), K1 / (3.0 * K1 + 4.0 * Gm)
+                            ker_a[sl] = cp.asnumpy((ga2 * gf2 * tm + ga1 * gf1 * ti) / (gf2 * tm + gf1 * ti))
+                    pos = end
+                except Exception as exc:
+                    if _is_oom_error(exc):
+                        _free_cupy_pool(cp)
+                        if chunk > 1:
+                            chunk = max(1, chunk // 2)
+                            continue
+                        warnings.warn(
+                            f"CuPy XRD grid OOM at chunk=1 ({exc}); falling back to CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        done = False
+                        break
+                    if pref == "cupy":
+                        raise
+                    warnings.warn(
+                        f"CuPy XRD grid failed ({exc}); falling back to CPU.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    done = False
+                    break
+            else:
+                par = par_a
+                tur = tur_a
+                ker = ker_a
+                done = True
+        except Exception as exc:
+            if pref == "cupy" and not _is_oom_error(exc):
+                raise
+            warnings.warn(
+                f"CuPy XRD grid failed ({exc}); falling back to CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             done = False
 
     if (
@@ -1110,58 +1435,135 @@ def evaluate_xrd_cte_grid_gpu(
         and info.platform_index is not None
         and info.device_index is not None
     ):
+        rom = np.empty((m_rows, n_f), dtype=np.float64)
+        par_a = np.empty((m_rows, n_f), dtype=np.float64)
+        tur_a = np.empty((m_rows, n_f), dtype=np.float64)
+        ker_a = np.empty((m_rows, n_f), dtype=np.float64)
+        chunk_rows = m_rows > 1
+        axis_len = m_rows if chunk_rows else n_f
+        bytes_per_step = max(64, (n_f if chunk_rows else m_rows) * 40)
+        chunk = max(1, min(axis_len, estimate_vram_batch_size(bytes_per_step, device=device)))
+        pos = 0
         try:
             import pyopencl as cl
 
             ctx, queue, prg, dev_lock = _get_opencl_program(info.platform_index, info.device_index)
             mf = cl.mem_flags
-            n_tot = m_rows * n_f
-            rom = np.empty((m_rows, n_f), dtype=np.float64)
-            par_a = np.empty((m_rows, n_f), dtype=np.float64)
-            tur_a = np.empty((m_rows, n_f), dtype=np.float64)
-            ker_a = np.empty((m_rows, n_f), dtype=np.float64)
             with dev_lock:
                 kern = cl.Kernel(prg, "two_phase_cte_grid_f64")
-                d_a1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a1))
-                d_a2 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a2))
-                d_f1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(f1))
-                d_rom = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
-                d_par = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
-                d_tur = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
-                d_ker = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
-                block = 128
-                gsize = ((n_tot + block - 1) // block) * block
-                kern(
-                    queue,
-                    (gsize,),
-                    (block,),
-                    d_a1,
-                    d_a2,
-                    d_f1,
-                    np.float64(E1),
-                    np.float64(E2),
-                    np.float64(K1),
-                    np.float64(K2),
-                    np.float64(Gm),
-                    np.int32(role_mode),
-                    np.int32(m_rows),
-                    np.int32(n_f),
-                    d_rom,
-                    d_par,
-                    d_tur,
-                    d_ker,
-                )
-                cl.enqueue_copy(queue, rom, d_rom)
-                cl.enqueue_copy(queue, par_a, d_par)
-                cl.enqueue_copy(queue, tur_a, d_tur)
-                cl.enqueue_copy(queue, ker_a, d_ker).wait()
-            par = par_a if (E1 > 0 and E2 > 0) else None
-            tur = tur_a if (K1 > 0 and K2 > 0) else None
-            ker = ker_a if role_mode != 0 else None
-            done = True
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
+                if chunk_rows:
+                    d_f1_const = cl.Buffer(
+                        ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(f1, dtype=np.float64)
+                    )
+                else:
+                    d_a1_const = cl.Buffer(
+                        ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a1, dtype=np.float64)
+                    )
+                    d_a2_const = cl.Buffer(
+                        ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a2, dtype=np.float64)
+                    )
+
+                while pos < axis_len:
+                    end = min(axis_len, pos + chunk)
+                    try:
+                        if chunk_rows:
+                            cur_m, cur_nf = end - pos, n_f
+                            d_a1 = cl.Buffer(
+                                ctx,
+                                mf.READ_ONLY | mf.COPY_HOST_PTR,
+                                hostbuf=np.ascontiguousarray(a1[pos:end], dtype=np.float64),
+                            )
+                            d_a2 = cl.Buffer(
+                                ctx,
+                                mf.READ_ONLY | mf.COPY_HOST_PTR,
+                                hostbuf=np.ascontiguousarray(a2[pos:end], dtype=np.float64),
+                            )
+                            d_f1 = d_f1_const
+                            sl = (slice(pos, end), slice(None))
+                        else:
+                            cur_m, cur_nf = m_rows, end - pos
+                            d_a1, d_a2 = d_a1_const, d_a2_const
+                            d_f1 = cl.Buffer(
+                                ctx,
+                                mf.READ_ONLY | mf.COPY_HOST_PTR,
+                                hostbuf=np.ascontiguousarray(f1[pos:end], dtype=np.float64),
+                            )
+                            sl = (slice(None), slice(pos, end))
+
+                        n_tot = cur_m * cur_nf
+                        d_rom = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
+                        d_par = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
+                        d_tur = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
+                        d_ker = cl.Buffer(ctx, mf.WRITE_ONLY, n_tot * 8)
+                        block = 128
+                        gsize = ((n_tot + block - 1) // block) * block
+                        kern(
+                            queue,
+                            (gsize,),
+                            (block,),
+                            d_a1,
+                            d_a2,
+                            d_f1,
+                            np.float64(E1),
+                            np.float64(E2),
+                            np.float64(K1),
+                            np.float64(K2),
+                            np.float64(Gm),
+                            np.int32(role_mode),
+                            np.int32(cur_m),
+                            np.int32(cur_nf),
+                            d_rom,
+                            d_par,
+                            d_tur,
+                            d_ker,
+                        )
+                        c_rom = np.empty((cur_m, cur_nf), dtype=np.float64)
+                        c_par = np.empty((cur_m, cur_nf), dtype=np.float64)
+                        c_tur = np.empty((cur_m, cur_nf), dtype=np.float64)
+                        c_ker = np.empty((cur_m, cur_nf), dtype=np.float64)
+                        cl.enqueue_copy(queue, c_rom, d_rom)
+                        cl.enqueue_copy(queue, c_par, d_par)
+                        cl.enqueue_copy(queue, c_tur, d_tur)
+                        cl.enqueue_copy(queue, c_ker, d_ker).wait()
+                        rom[sl] = c_rom
+                        par_a[sl] = c_par
+                        tur_a[sl] = c_tur
+                        ker_a[sl] = c_ker
+                        pos = end
+                    except Exception as exc:
+                        if _is_oom_error(exc):
+                            if chunk > 1:
+                                chunk = max(1, chunk // 2)
+                                continue
+                            warnings.warn(
+                                f"OpenCL XRD grid OOM at chunk=1 ({exc}); falling back to CPU.",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                            done = False
+                            break
+                        if pref == "opencl":
+                            raise
+                        warnings.warn(
+                            f"OpenCL XRD grid failed ({exc}); falling back to CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        done = False
+                        break
+                else:
+                    par = par_a if (E1 > 0 and E2 > 0) else None
+                    tur = tur_a if (K1 > 0 and K2 > 0) else None
+                    ker = ker_a if role_mode != 0 else None
+                    done = True
+        except Exception as exc:
+            if pref == "opencl" and not _is_oom_error(exc):
+                raise
+            warnings.warn(
+                f"OpenCL XRD grid failed ({exc}); falling back to CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             done = False
 
     if not done:
@@ -1369,6 +1771,7 @@ def evaluate_monte_carlo_gpu(
     device: str | None = None,
 ) -> dict[str, Any]:
     """Batched float64 GPU/CPU Monte Carlo evaluation matching cte_app.uncertainty.run_monte_carlo."""
+    pref = resolve_device_preference(device)
     n = int(n_samples if n_samples is not None else settings.mc_n_samples)
     if n <= 0:
         raise ValueError("n_samples must be a positive integer.")
@@ -1413,7 +1816,7 @@ def evaluate_monte_carlo_gpu(
             "param_matrix": np.empty((0, 11), dtype=np.float64),
             "rejected": rejected,
             "n_total": n,
-            "backend": info.backend,
+            "backend": "cpu",
         }
 
     a1_v, a2_v = a1[idx], a2[idx]
@@ -1422,40 +1825,77 @@ def evaluate_monte_carlo_gpu(
     K1_v, K2_v = K1[idx], K2[idx]
     G1_v, G2_v = G1[idx], G2[idx]
 
-    use_gpu = info.backend == "cupy" and idx.size >= 128
+    use_gpu = info.backend == "cupy" and (idx.size >= 128 or pref == "cupy")
     used_gpu = False
     samples: np.ndarray | None = None
     if use_gpu:
+        n_valid = int(idx.size)
+        samples_buf = np.empty(n_valid, dtype=np.float64)
+        chunk = max(1, min(n_valid, estimate_vram_batch_size(128, device=device)))
+        pos = 0
         try:
             import cupy as cp
 
-            ga1, ga2 = cp.asarray(a1_v), cp.asarray(a2_v)
-            gf1, gf2 = cp.asarray(f1_v), cp.asarray(f2_v)
-            if model == ModelName.ROM:
-                g_out = gf1 * ga1 + gf2 * ga2
-            elif model == ModelName.PARALLEL:
-                gE1, gE2 = cp.asarray(E1_v), cp.asarray(E2_v)
-                g_out = (gf1 * gE1 * ga1 + gf2 * gE2 * ga2) / (gf1 * gE1 + gf2 * gE2)
-            elif model == ModelName.TURNER:
-                gK1, gK2 = cp.asarray(K1_v), cp.asarray(K2_v)
-                g_out = (gf1 * gK1 * ga1 + gf2 * gK2 * ga2) / (gf1 * gK1 + gf2 * gK2)
-            else:
-                gK1, gK2 = cp.asarray(K1_v), cp.asarray(K2_v)
-                if phase1.role == PhaseRole.MATRIX:
-                    gGm = cp.asarray(G1_v)
-                    tm = gK1 / (3.0 * gK1 + 4.0 * gGm)
-                    ti = gK2 / (3.0 * gK2 + 4.0 * gGm)
-                    g_out = (ga1 * gf1 * tm + ga2 * gf2 * ti) / (gf1 * tm + gf2 * ti)
-                else:
-                    gGm = cp.asarray(G2_v)
-                    tm = gK2 / (3.0 * gK2 + 4.0 * gGm)
-                    ti = gK1 / (3.0 * gK1 + 4.0 * gGm)
-                    g_out = (ga2 * gf2 * tm + ga1 * gf1 * ti) / (gf2 * tm + gf1 * ti)
-            samples = cp.asnumpy(g_out)
-            used_gpu = True
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
+            while pos < n_valid:
+                end = min(n_valid, pos + chunk)
+                try:
+                    ga1, ga2 = cp.asarray(a1_v[pos:end]), cp.asarray(a2_v[pos:end])
+                    gf1, gf2 = cp.asarray(f1_v[pos:end]), cp.asarray(f2_v[pos:end])
+                    if model == ModelName.ROM:
+                        g_out = gf1 * ga1 + gf2 * ga2
+                    elif model == ModelName.PARALLEL:
+                        gE1, gE2 = cp.asarray(E1_v[pos:end]), cp.asarray(E2_v[pos:end])
+                        g_out = (gf1 * gE1 * ga1 + gf2 * gE2 * ga2) / (gf1 * gE1 + gf2 * gE2)
+                    elif model == ModelName.TURNER:
+                        gK1, gK2 = cp.asarray(K1_v[pos:end]), cp.asarray(K2_v[pos:end])
+                        g_out = (gf1 * gK1 * ga1 + gf2 * gK2 * ga2) / (gf1 * gK1 + gf2 * gK2)
+                    else:
+                        gK1, gK2 = cp.asarray(K1_v[pos:end]), cp.asarray(K2_v[pos:end])
+                        if phase1.role == PhaseRole.MATRIX:
+                            gGm = cp.asarray(G1_v[pos:end])
+                            tm = gK1 / (3.0 * gK1 + 4.0 * gGm)
+                            ti = gK2 / (3.0 * gK2 + 4.0 * gGm)
+                            g_out = (ga1 * gf1 * tm + ga2 * gf2 * ti) / (gf1 * tm + gf2 * ti)
+                        else:
+                            gGm = cp.asarray(G2_v[pos:end])
+                            tm = gK2 / (3.0 * gK2 + 4.0 * gGm)
+                            ti = gK1 / (3.0 * gK1 + 4.0 * gGm)
+                            g_out = (ga2 * gf2 * tm + ga1 * gf1 * ti) / (gf2 * tm + gf1 * ti)
+                    samples_buf[pos:end] = cp.asnumpy(g_out)
+                    pos = end
+                except Exception as exc:
+                    if _is_oom_error(exc):
+                        _free_cupy_pool(cp)
+                        if chunk > 1:
+                            chunk = max(1, chunk // 2)
+                            continue
+                        warnings.warn(
+                            f"CuPy Monte Carlo OOM at chunk=1 ({exc}); falling back to CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        samples_buf = None
+                        break
+                    if pref == "cupy":
+                        raise
+                    warnings.warn(
+                        f"CuPy Monte Carlo failed ({exc}); falling back to CPU.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    samples_buf = None
+                    break
+            if samples_buf is not None:
+                samples = samples_buf
+                used_gpu = True
+        except Exception as exc:
+            if pref == "cupy" and not _is_oom_error(exc):
+                raise
+            warnings.warn(
+                f"CuPy Monte Carlo failed ({exc}); falling back to CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             samples = None
 
     if samples is None:

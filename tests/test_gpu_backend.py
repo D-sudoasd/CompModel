@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -21,9 +24,11 @@ from cte_app.composite_models import (
 )
 from cte_app.composite_project import demo_project, sweep
 from cte_app.gpu_backend import (
+    GPUBackendInfo,
     device_context,
     estimate_vram_batch_size,
     evaluate_homogenization_sweep_gpu,
+    evaluate_monte_carlo_gpu,
     evaluate_xrd_cte_grid_gpu,
     get_gpu_backend,
     resolve_device_preference,
@@ -442,3 +447,320 @@ def test_multithreaded_gpu_opencl_and_cupy_concurrency():
         for r1, r2 in results:
             assert np.allclose(r1, ref_el, rtol=1e-12, atol=1e-12)
             assert np.allclose(r2, ref_ker, rtol=1e-13, atol=1e-15)
+
+
+def test_explicit_device_token_validation_and_upfront_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    proj = demo_project()
+    p1 = PhaseInput(
+        phase_name="A",
+        role=PhaseRole.MATRIX,
+        volume_fraction=0.6,
+        Young_modulus_E=70.0,
+        Poisson_ratio_nu=0.33,
+        use_direct_scalar_cte=True,
+        direct_alpha=22.0,
+    )
+    p2 = PhaseInput(
+        phase_name="B",
+        role=PhaseRole.INCLUSION,
+        volume_fraction=0.4,
+        Young_modulus_E=300.0,
+        Poisson_ratio_nu=0.22,
+        use_direct_scalar_cte=True,
+        direct_alpha=5.0,
+    )
+    settings = ProjectSettings(mc_n_samples=16, mc_seed=1)
+
+    for bad in ("", "   ", "tpu", "mps", "vulkan"):
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            resolve_device_preference(bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            get_gpu_backend(bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            with device_context(bad):
+                pass
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            estimate_vram_batch_size(device=bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            sweep(proj, "elastic", 0, points=4, device=bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            sweep(proj, "elastic", 0, points=32, device=bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            run_monte_carlo(p1, p2, settings, n_samples=4, device=bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            evaluate_homogenization_sweep_gpu(proj, "elastic", points=2, device=bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            evaluate_xrd_cte_grid_gpu(p1, p2, f1_grid=[0.5], device=bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            evaluate_monte_carlo_gpu(p1, p2, settings, n_samples=4, device=bad)
+        if bad.strip():
+            with monkeypatch.context() as m:
+                m.setenv("COMPCTE_DEVICE", bad)
+                with pytest.raises(ValueError, match="Unsupported device preference"):
+                    resolve_device_preference()
+
+
+def test_composite_project_sweep_error_propagation_and_auto_fallback() -> None:
+    proj = demo_project()
+    ref_cpu = sweep(proj, "elastic", phase_index=0, points=24, xi=2.0, device="cpu")
+
+    # 1. Domain and validation errors MUST NEVER be swallowed
+    for exc_cls in (HomogenizationError, ValueError, TypeError, KeyError, IndexError):
+        with patch("cte_app.gpu_backend.evaluate_homogenization_sweep_gpu", side_effect=exc_cls("domain boom")):
+            for dev in ("auto", "cupy", "opencl"):
+                with pytest.raises(exc_cls, match="domain boom"):
+                    sweep(proj, "elastic", phase_index=0, points=24, xi=2.0, device=dev)
+
+    # 2. Explicit-device non-OOM RuntimeError MUST propagate cleanly
+    with patch("cte_app.gpu_backend.evaluate_homogenization_sweep_gpu", side_effect=RuntimeError("cuda boom")):
+        for dev in ("cupy", "opencl"):
+            with pytest.raises(RuntimeError, match="cuda boom"):
+                sweep(proj, "elastic", phase_index=0, points=24, xi=2.0, device=dev)
+        with device_context("cupy"):
+            with pytest.raises(RuntimeError, match="cuda boom"):
+                sweep(proj, "elastic", phase_index=0, points=24, xi=2.0)
+
+        # 3. "auto" fallback MUST emit RuntimeWarning and return valid CPU results
+        with pytest.warns(RuntimeWarning, match="cuda boom"):
+            rows_auto = sweep(proj, "elastic", phase_index=0, points=24, xi=2.0, device="auto")
+        assert len(rows_auto) == len(ref_cpu)
+        for ra, rc in zip(rows_auto, ref_cpu, strict=True):
+            assert ra["model"] == rc["model"]
+            assert ra["value_SI"] == pytest.approx(rc["value_SI"], rel=1e-13, abs=1e-15)
+
+    # 4. OOM fallback emits RuntimeWarning even on explicit device
+    with patch("cte_app.gpu_backend.evaluate_homogenization_sweep_gpu", side_effect=MemoryError("oom boom")):
+        with pytest.warns(RuntimeWarning, match="oom boom"):
+            rows_oom = sweep(proj, "elastic", phase_index=0, points=24, xi=2.0, device="cupy")
+        assert len(rows_oom) == len(ref_cpu)
+
+
+def test_uncertainty_monte_carlo_error_propagation_and_auto_fallback() -> None:
+    p1 = PhaseInput(
+        phase_name="A",
+        role=PhaseRole.MATRIX,
+        volume_fraction=0.6,
+        volume_fraction_sd=0.02,
+        Young_modulus_E=70.0,
+        Poisson_ratio_nu=0.33,
+        use_direct_scalar_cte=True,
+        direct_alpha=22.0,
+    )
+    p2 = PhaseInput(
+        phase_name="B",
+        role=PhaseRole.INCLUSION,
+        volume_fraction=0.4,
+        volume_fraction_sd=0.02,
+        Young_modulus_E=300.0,
+        Poisson_ratio_nu=0.22,
+        use_direct_scalar_cte=True,
+        direct_alpha=5.0,
+    )
+    settings = ProjectSettings(mc_n_samples=64, mc_seed=11)
+    ref = run_monte_carlo(p1, p2, settings, model=ModelName.KERNER, device="cpu")
+
+    with patch("cte_app.gpu_backend.evaluate_monte_carlo_gpu", side_effect=RuntimeError("mc cuda boom")):
+        with pytest.raises(RuntimeError, match="mc cuda boom"):
+            run_monte_carlo(p1, p2, settings, model=ModelName.KERNER, device="cupy")
+        with pytest.warns(RuntimeWarning, match="mc cuda boom"):
+            auto_mc = run_monte_carlo(p1, p2, settings, model=ModelName.KERNER, device="auto")
+        assert auto_mc.n_accepted == ref.n_accepted == 64
+        assert auto_mc.mean == pytest.approx(ref.mean, rel=0.05)
+
+
+def test_gpu_backend_explicit_vs_auto_fallback_and_typeerror_safety() -> None:
+    proj = demo_project()
+    p1 = PhaseInput(
+        phase_name="A",
+        role=PhaseRole.MATRIX,
+        volume_fraction=0.6,
+        Young_modulus_E=70.0,
+        Poisson_ratio_nu=0.33,
+        r_factor_definition=RFactorDefinition.THEORETICAL_RELATIVE_INTENSITY,
+        plane_rows=[PlaneFamilyRow(h=1, k=1, l=0, alpha_hkl=22.0, peak_area=80.0, R_factor=1.5)],
+    )
+    p2 = PhaseInput(
+        phase_name="B",
+        role=PhaseRole.INCLUSION,
+        volume_fraction=0.4,
+        Young_modulus_E=300.0,
+        Poisson_ratio_nu=0.22,
+        use_direct_scalar_cte=True,
+        direct_alpha=5.0,
+    )
+    f1_grid = np.linspace(0.0, 1.0, 256)
+    settings = ProjectSettings(mc_n_samples=256, mc_seed=9)
+
+    # Unavailable explicit backend raises RuntimeError upfront (even below size thresholds)
+    with patch("cte_app.gpu_backend._probe_cupy", side_effect=RuntimeError("CUDA driver error")):
+        with pytest.raises(RuntimeError, match="CUDA driver error"):
+            get_gpu_backend("cupy")
+        with pytest.raises(RuntimeError, match="CUDA driver error"):
+            evaluate_homogenization_sweep_gpu(proj, "elastic", points=2, device="cupy")
+        with pytest.raises(RuntimeError, match="CUDA driver error"):
+            evaluate_xrd_cte_grid_gpu(p1, p2, f1_grid=[0.5], device="cupy")
+        with pytest.raises(RuntimeError, match="CUDA driver error"):
+            evaluate_monte_carlo_gpu(p1, p2, settings, n_samples=4, device="cupy")
+
+    with patch("cte_app.gpu_backend.select_opencl_device", return_value=None):
+        with pytest.raises(RuntimeError, match="OpenCL FP64 backend requested explicitly"):
+            get_gpu_backend("opencl")
+
+    # Non-OOM TypeError inside GPU compute try blocks:
+    # - explicit device="cupy" / "opencl" propagates TypeError
+    # - device="auto" emits RuntimeWarning and completes on CPU (no _VALIDATION_ERRORS crash)
+    fake_cu = GPUBackendInfo(backend="cupy", device_name="FakeRTX", vram_free_bytes=8 * 1024**3)
+    fake_cl = GPUBackendInfo(
+        backend="opencl",
+        device_name="FakeCL",
+        platform_index=0,
+        device_index=0,
+        vram_free_bytes=8 * 1024**3,
+    )
+    ref_el = evaluate_homogenization_sweep_gpu(proj, "elastic", points=128, device="cpu")
+    ref_xrd = evaluate_xrd_cte_grid_gpu(p1, p2, f1_grid=f1_grid, device="cpu")
+    ref_mc = evaluate_monte_carlo_gpu(p1, p2, settings, model=ModelName.KERNER, device="cpu")
+
+    fake_cp_type = SimpleNamespace(
+        asarray=lambda *a, **k: (_ for _ in ()).throw(TypeError("cupy type mismatch")),
+    )
+    with patch("cte_app.gpu_backend.get_gpu_backend", return_value=fake_cu):
+        with patch.dict("sys.modules", {"cupy": fake_cp_type}):
+            with pytest.raises(TypeError, match="cupy type mismatch"):
+                evaluate_homogenization_sweep_gpu(proj, "elastic", points=128, device="cupy")
+            with pytest.warns(RuntimeWarning, match="cupy type mismatch"):
+                out_el = evaluate_homogenization_sweep_gpu(proj, "elastic", points=128, device="auto")
+            assert out_el["backend"] == "cpu"
+            assert np.allclose(out_el["models"]["Hill"]["E"], ref_el["models"]["Hill"]["E"])
+
+            with pytest.raises(TypeError, match="cupy type mismatch"):
+                evaluate_xrd_cte_grid_gpu(p1, p2, f1_grid=f1_grid, device="cupy")
+            with pytest.warns(RuntimeWarning, match="cupy type mismatch"):
+                out_xrd = evaluate_xrd_cte_grid_gpu(p1, p2, f1_grid=f1_grid, device="auto")
+            assert out_xrd["backend"] == "cpu"
+            assert np.allclose(out_xrd["kerner_SI"], ref_xrd["kerner_SI"])
+
+            with pytest.raises(TypeError, match="cupy type mismatch"):
+                evaluate_monte_carlo_gpu(p1, p2, settings, model=ModelName.KERNER, device="cupy")
+            with pytest.warns(RuntimeWarning, match="cupy type mismatch"):
+                out_mc = evaluate_monte_carlo_gpu(p1, p2, settings, model=ModelName.KERNER, device="auto")
+            assert out_mc["backend"] == "cpu"
+            assert np.allclose(out_mc["samples"], ref_mc["samples"])
+
+    with patch("cte_app.gpu_backend.get_gpu_backend", return_value=fake_cl):
+        with patch("cte_app.gpu_backend._get_opencl_program", side_effect=TypeError("opencl type mismatch")):
+            with pytest.raises(TypeError, match="opencl type mismatch"):
+                evaluate_homogenization_sweep_gpu(proj, "elastic", points=128, device="opencl")
+            with pytest.warns(RuntimeWarning, match="opencl type mismatch"):
+                out_el_cl = evaluate_homogenization_sweep_gpu(proj, "elastic", points=128, device="auto")
+            assert out_el_cl["backend"] == "cpu"
+            assert np.allclose(out_el_cl["models"]["Hill"]["E"], ref_el["models"]["Hill"]["E"])
+
+            with pytest.raises(TypeError, match="opencl type mismatch"):
+                evaluate_xrd_cte_grid_gpu(p1, p2, f1_grid=f1_grid, device="opencl")
+            with pytest.warns(RuntimeWarning, match="opencl type mismatch"):
+                out_xrd_cl = evaluate_xrd_cte_grid_gpu(p1, p2, f1_grid=f1_grid, device="auto")
+            assert out_xrd_cl["backend"] == "cpu"
+            assert np.allclose(out_xrd_cl["kerner_SI"], ref_xrd["kerner_SI"])
+
+
+def test_oom_chunk_halving_and_chunk1_fallback_for_compcte() -> None:
+    if get_gpu_backend().backend != "cupy":
+        pytest.skip("CuPy CUDA backend not active")
+    import cupy as cp
+
+    proj = demo_project()
+    ref_el = evaluate_homogenization_sweep_gpu(proj, "elastic", points=64, device="cpu")
+    orig_asarray = cp.asarray
+    seen_el_rows: list[int] = []
+
+    def flaky_el_asarray(arr, *args, **kwargs):
+        np_a = np.asarray(arr)
+        if np_a.ndim == 2 and np_a.shape[1] == 2:
+            seen_el_rows.append(int(np_a.shape[0]))
+            if np_a.shape[0] > 8:
+                raise cp.cuda.memory.OutOfMemoryError(0, 1)
+        return orig_asarray(arr, *args, **kwargs)
+
+    with patch("cte_app.gpu_backend.estimate_vram_batch_size", return_value=64):
+        with patch.object(cp, "asarray", side_effect=flaky_el_asarray):
+            out_el = evaluate_homogenization_sweep_gpu(proj, "elastic", points=64, device="cupy")
+    assert out_el["backend"] == "cupy"
+    assert any(r > 8 for r in seen_el_rows) and any(r <= 8 for r in seen_el_rows)
+    assert np.allclose(out_el["models"]["Hill"]["E"], ref_el["models"]["Hill"]["E"], rtol=1e-12)
+
+    # Persistent OOM at chunk=1 falls back to CPU with RuntimeWarning
+    def always_oom(arr, *args, **kwargs):
+        np_a = np.asarray(arr)
+        if np_a.ndim == 2 and np_a.shape[1] == 2:
+            raise cp.cuda.memory.OutOfMemoryError(0, 1)
+        return orig_asarray(arr, *args, **kwargs)
+
+    with patch("cte_app.gpu_backend.estimate_vram_batch_size", return_value=1):
+        with patch.object(cp, "asarray", side_effect=always_oom):
+            with pytest.warns(RuntimeWarning, match="OOM at chunk=1"):
+                out_fb = evaluate_homogenization_sweep_gpu(proj, "elastic", points=16, device="cupy")
+    assert out_fb["backend"] == "cpu"
+    assert np.allclose(
+        out_fb["models"]["Hill"]["E"],
+        evaluate_homogenization_sweep_gpu(proj, "elastic", points=16, device="cpu")["models"]["Hill"]["E"],
+        rtol=1e-12,
+    )
+
+
+def test_honest_resolved_backend_and_zero_dll_cpu_isolation() -> None:
+    proj = demo_project()
+    assert evaluate_homogenization_sweep_gpu(proj, "k", points=128, device="cupy")["backend"] == "cpu"
+    if get_gpu_backend("opencl").backend == "opencl":
+        assert evaluate_homogenization_sweep_gpu(proj, "alpha", points=128, device="opencl")["backend"] == "cpu"
+        p1 = PhaseInput(
+            phase_name="A",
+            role=PhaseRole.MATRIX,
+            volume_fraction=0.6,
+            Young_modulus_E=70.0,
+            Poisson_ratio_nu=0.33,
+            use_direct_scalar_cte=True,
+            direct_alpha=22.0,
+        )
+        p2 = PhaseInput(
+            phase_name="B",
+            role=PhaseRole.INCLUSION,
+            volume_fraction=0.4,
+            Young_modulus_E=300.0,
+            Poisson_ratio_nu=0.22,
+            use_direct_scalar_cte=True,
+            direct_alpha=5.0,
+        )
+        mc_cl = evaluate_monte_carlo_gpu(
+            p1, p2, ProjectSettings(mc_n_samples=200, mc_seed=5), device="opencl"
+        )
+        assert mc_cl["backend"] == "cpu"
+
+    env = dict(os.environ)
+    env["SYNRAD_GPU"] = "0"
+    proc_bench = subprocess.run(
+        [sys.executable, "scripts/benchmark_gpu.py", "--devices", "cpu", "--repeats", "1"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "LOADED_GPU_DLLS=[]" in proc_bench.stdout
+
+    proc_mod = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "from cte_app.batch import main; "
+                "assert main(['--check-backend', '--no-gpu']) == 0; "
+                "assert 'cupy' not in sys.modules and 'pyopencl' not in sys.modules"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert '"backend": "cpu"' in proc_mod.stdout
